@@ -717,8 +717,8 @@ class GridView(QTableView):
             row, col = self.active()
             painter.setPen(QPen(accent, 2))
             painter.drawRect(self._place((row, col, row, col)).adjusted(0, 0, -1, -1))
-        corner = self._handle_cell()
-        if corner is not None:
+        if self.handle_point() is not None:
+            corner = self._handle_cell()
             half, cell = self._HANDLE // 2, self._place((*corner, *corner))
             square = QRect(cell.right() - half, cell.bottom() - half, self._HANDLE, self._HANDLE)
             painter.fillRect(square.adjusted(-1, -1, 1, 1), QColor(ui.theme_color("surface")))
