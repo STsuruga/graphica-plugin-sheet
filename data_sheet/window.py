@@ -1,6 +1,7 @@
 """データシートのウィンドウ。本体のタブごとに1つで、閉じるボタンでは隠すだけ(次に開くと続きから)。"""
 import logging
 import os
+import time
 from bisect import bisect_left, bisect_right
 
 from graphica.plugin import ui
@@ -34,6 +35,7 @@ WINDOW_TITLE = "データシート"
 _READ_FILTER = "表のファイル (*.csv *.txt *.tsv *.dat *.xlsx *.xlsm *.xls);;すべてのファイル (*)"
 _STATISTICS_DELAY_MS = 60
 _FIND_DELAY_MS = 200
+_MAX_FIND_WAIT_MS = 1500
 
 
 class _FormulaText(str):
@@ -1150,7 +1152,12 @@ class SheetWindow(QWidget):
     def _find(self, go=False):
         """探し直す。go なら、今のセルか、その後ろで最初に見つかったセルへ移る。"""
         self._find_timer.stop()
+        start = time.perf_counter()
         self._found = arrange.find_all(self.sheet, self.model.content_text, *self.find_bar.conditions())
+        taken = round((time.perf_counter() - start) * 1000)
+        # 大きな表では、打つたびに止まらないよう、探すのにかかる時間だけ長く待つ
+        self.find_bar.set_extra_delay(min(taken, _MAX_FIND_WAIT_MS))
+        self._find_timer.setInterval(_FIND_DELAY_MS + min(taken, _MAX_FIND_WAIT_MS))
         if self._find_rects and self.find_bar.scope_check.isChecked():
             self._found = [(r, c) for r, c in self._found
                            if any(r0 <= r <= r1 and c0 <= c <= c1 for r0, c0, r1, c1 in self._find_rects)]
@@ -1327,7 +1334,7 @@ class SheetWindow(QWidget):
         blank = self.sheet if self.book.is_blank() else None
         sheets = []
         for table in tables:
-            sheet = self.book.create_sheet(table.name, table.rows)
+            sheet = self.book.create_sheet(table.name, table.rows, replacing=blank)
             taken = {s.name.lower() for s in sheets}
             base, number = sheet.name, 2
             while sheet.name.lower() in taken:
@@ -1370,7 +1377,7 @@ class SheetWindow(QWidget):
             blank = self.sheet if self.book.is_blank() else None
             columns = [[from_foreign(v) for v in ds.df.iloc[:, i]] for i in range(len(ds.df.columns))]
             sheet = self.book.create_sheet(ds.name, [list(row) for row in zip(*columns)], [str(c) for c in ds.df.columns],
-                                           [int(i) for i in ds.df.index] if can_link else None)
+                                           [int(i) for i in ds.df.index] if can_link else None, replacing=blank)
             commands = [AddSheet(sheet)] + ([RemoveSheet(blank.id)] if blank is not None else [])
             self.run(Group(commands, "データセットを開く"))
             if linked and not (existing is None and can_link and self.manager.link_opened_dataset(ds, sheet)):

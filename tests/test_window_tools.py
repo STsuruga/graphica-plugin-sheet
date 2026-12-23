@@ -980,3 +980,25 @@ def test_opening_the_bar_does_not_move_the_selection(drive):
     d.key(K.Key_F, modifiers=M.ControlModifier)
     QTest.qWait(200)
     assert d.w.grid.active() == (1, 1) and d.w._found == [(0, 0), (2, 0)]
+
+
+def test_masked_points_follow_their_data_when_only_a_part_is_sorted(drive):
+    from data_sheet import frames
+    d = drive([[3, 30, None, 1], [1, 10, None, 2], [2, 20, None, 3]])      # D 列に別の表があるので、行ごとは動かせない
+    d.w._plot([frames.make_link(d.w.sheet, 0, 1, 0, 2, None)], True)
+    ds = d.w.ctx.datasets()[0]
+    ds.masked_row_indices = [0]                                            # (3, 30)
+    d.at(0, 0)
+    d.w.sort(False)
+    assert ds.df.loc[ds.masked_row_indices].iloc[0].tolist() == [3, 30] and d.value(0, 3) == 1
+    d.w.undo()
+    assert ds.masked_row_indices == [0] and ds.df.loc[0].tolist() == [3, 30]
+    d.w.redo()
+    assert ds.masked_row_indices == [2]
+
+
+def test_opening_a_file_keeps_the_name_of_its_first_sheet(drive):
+    from data_sheet import fileio
+    d = drive(None)
+    d.w._add_tables([fileio.TableData("Sheet1", [[1]])])
+    assert [s.name for s in d.w.book.sheets] == ["Sheet1"]

@@ -91,6 +91,9 @@ class FindBar(QWidget):
         self.hide()
         self.closed.emit()
 
+    def set_extra_delay(self, milliseconds):
+        self._timer.setInterval(_DELAY_MS + milliseconds)
+
     def conditions(self):
         return self.text_edit.text(), self.case_check.isChecked(), self.whole_check.isChecked()
 
