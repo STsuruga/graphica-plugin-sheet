@@ -26,6 +26,8 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
 - 行は id で追う。id が df の index になるので、途中に行を入れても本体のマスク(index ラベル)がずれない。
 - 編集は `ds.df = 新しい表; ctx.redraw()` で反映する。本体の Undo を増やさず、シートの Undo だけに入れる。
 - redraw のたびに on_datasets_changed が来る。reconcile は前に渡した写し(snapshot)と比べ、本体側の編集だけを衝突とみなす。
+- 1つにまとめたデータセットのつながりは、列が3つ以上で dataset_name が空(名前を Y の見出しに合わせて変えない)。
+  本体のデータセットは Y を1列しか描けないので、描くのは1本だけ。
 - 保存用の変換は大きな表で時間がかかるので、revision が変わったときだけ渡す。
 - 読めない版のデータが入ったプロジェクトでは編集を止め、上書きしない。
 - SheetModel.flags は選択のたびにセルの数だけ呼ばれる。見出しで initStyleOptionForIndex を使わない(5万行の全選択が 4 秒 → 0.03 秒)。
