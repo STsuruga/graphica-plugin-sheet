@@ -11,7 +11,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 from xml.etree import ElementTree
 
-from .address import column_letters
+from .address import column_letters, range_label
+from .filters import Values
+from .functions import serial
 from .styles import PLAIN, Style, from_excel, normalized
 from .values import ERRORS, CellError, from_foreign, full_text, is_number, parse_text
 
@@ -363,18 +365,52 @@ def _fill_results(path, results):
         os.remove(temporary)
 
 
+@dataclass
+class FilterRange:
+    """xlsx に書くフィルター。rect は見出しの行を含む範囲、hidden は隠す行。どちらも書き出した先での番号。"""
+    rect: tuple
+    conditions: list  # [(範囲の中の列の番号, filters の条件, {文字: 日時})]
+    hidden: frozenset
+
+
+_CUSTOM = {">=": "greaterThanOrEqual", ">": "greaterThan", "<=": "lessThanOrEqual", "<": "lessThan", "=": "equal", "<>": "notEqual",
+           "contains": "equal", "lacks": "notEqual", "begins": "equal", "ends": "equal"}
+_WILD = {"contains": "*{}*", "lacks": "*{}*", "begins": "{}*", "ends": "*{}"}
+
+
+def _filter_column(number, condition, moments):
+    from openpyxl.worksheet.filters import CustomFilter, CustomFilters, DateGroupItem, FilterColumn, Filters
+    if isinstance(condition, Values):
+        # 日付は、文字ではなく年月日で書かないと Excel が選べない
+        dates = [DateGroupItem(year=m.year, month=m.month, day=m.day, hour=m.hour, minute=m.minute, second=m.second,
+                               dateTimeGrouping="second")
+                 for text, m in sorted(moments.items()) if text in condition.shown]
+        return FilterColumn(colId=number, filters=Filters(
+            blank="" in condition.shown or None, dateGroupItem=dates,
+            filter=[_ILLEGAL_XLSX.sub("", text) for text in sorted(condition.shown) if text and text not in moments]))
+    made = []
+    for name, typed in condition.tests:
+        value = parse_text(typed)
+        if name in _WILD:
+            text = _WILD[name].format(re.sub(r"([*?~])", r"~\1", full_text(value)))
+        else:
+            text = full_text(serial(value) if isinstance(value, dt.datetime) else value)
+        made.append(CustomFilter(operator=_CUSTOM[name], val=_ILLEGAL_XLSX.sub("", text)))
+    return FilterColumn(colId=number, customFilters=CustomFilters(_and=not condition.either, customFilter=made))
+
+
 def write_xlsx(path, tables):
     """tables は (シート名, 行のリスト, 見出しの行か None) の並び。セルは値か FormulaCell。
 
-    4つ目に、行のリストと同じ形の Style の並び(None でもよい)を付けられる。
+    4つ目に、行のリストと同じ形の Style の並び、5つ目に FilterRange を付けられる(None でもよい)。
     """
-    tables = [(*table, None) if len(table) == 3 else table for table in tables]
+    tables = [(*table, None, None)[:5] for table in tables]
     import openpyxl
     from openpyxl.cell import WriteOnlyCell
     from openpyxl.styles import Font, PatternFill
     from openpyxl.worksheet.formula import ArrayFormula
 
-    for name, rows, names, _styles in tables:  # openpyxl は越えても黙って書き、Excel で開けないファイルになる
+    for name, rows, names, _styles, _filter in tables:  # openpyxl は越えても黙って書き、Excel で開けないファイルになる
         height = len(rows) + (names is not None)
         width = max([len(row) for row in rows] + [len(names or ())])
         if height > XLSX_MAX_ROWS or width > XLSX_MAX_COLUMNS:
@@ -382,8 +418,13 @@ def write_xlsx(path, tables):
                             f"({XLSX_MAX_ROWS:,} 行 × {XLSX_MAX_COLUMNS:,} 列)を越えています。csv か txt でエクスポートしてください。")
     book = openpyxl.Workbook(write_only=True)
     results, fonts, fills = {}, {}, {}
-    for index, (name, rows, names, styles) in enumerate(tables, 1):
+    for index, (name, rows, names, styles, chosen) in enumerate(tables, 1):
         sheet = book.create_sheet(name)
+        if chosen is not None:
+            sheet.auto_filter.ref = range_label(*chosen.rect)
+            sheet.auto_filter.filterColumn = [_filter_column(*entry) for entry in chosen.conditions]
+            for row in chosen.hidden:
+                sheet.row_dimensions[row + 1].hidden = True
         written_results = results.setdefault(f"xl/worksheets/sheet{index}.xml", [])
 
         def cell(value, col=0, row=0):

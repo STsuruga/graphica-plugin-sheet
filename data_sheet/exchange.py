@@ -1,7 +1,8 @@
 """シートと xlsx の表(fileio の TableData・FormulaCell)の間で、数式を受け渡す。"""
 import datetime as dt
 
-from .fileio import FormulaCell
+from .fileio import FilterRange, FormulaCell
+from .filters import cell_text
 from .formula import FormulaSyntaxError, formula_text, move_formula, needs_array
 from .functions import FUNCTIONS, serial
 from .recalc import NAMES
@@ -56,10 +57,31 @@ def _same(a, b):
     return a == b
 
 
-def tables_to_write(book, parts, with_names, with_formulas):
+def _filter_to_write(sheet, r0, cols, shift):
+    """fileio の FilterRange。Excel のフィルターには見出しの行が要るので、無ければ None(全部の行が見える)。"""
+    chosen = sheet.filter
+    if chosen is None or r0 or cols[0]:
+        return None
+    rows, inside_cols = chosen.rows(sheet), [c for c in chosen.columns(sheet) if c < len(cols)]
+    top = rows.start - 1 + shift
+    if top < 0 or not rows or not inside_cols:
+        return None
+    conditions = []
+    for column_id, condition in chosen.conditions.items():
+        col = sheet.column_index(column_id)
+        if col in inside_cols:
+            moments = {cell_text(sheet, row, col): sheet.cell(row, col) for row in rows
+                       if isinstance(sheet.cell(row, col), dt.datetime)}
+            conditions.append((col - inside_cols[0], condition, moments))
+    return FilterRange((top, inside_cols[0], rows.stop - 1 + shift, inside_cols[-1]), conditions,
+                       frozenset(row + shift for row in sheet.hidden_rows()))
+
+
+def tables_to_write(book, parts, with_names, with_formulas, with_hidden=True):
     """fileio に渡す (シート名, 行のリスト, 列名の行か None)。parts は (シート, (最初の行, 最後の行), 列の並び)。
 
     数式の番地は、書き出した先での場所に合わせる。書き出さないセルを指す数式は値にする。
+    with_hidden が偽なら、フィルターで隠れている行を除く(行がずれるので、そのシートの数式は値にする)。
     """
     names, places = {}, {}
     for sheet, (r0, r1), cols in parts:
@@ -70,7 +92,7 @@ def tables_to_write(book, parts, with_names, with_formulas):
         places[sheet.id] = (r0, r1, {c: i for i, c in enumerate(cols)}, 0 if names[sheet.id] is None else 1, everything)
 
     def write(sheet, row, col):
-        formula = sheet.formula(row, col) if with_formulas else None
+        formula = sheet.formula(row, col) if with_formulas and (with_hidden or not sheet.hidden) else None
         if formula is None:
             return sheet.cell(row, col)
         lost = []
@@ -98,6 +120,10 @@ def tables_to_write(book, parts, with_names, with_formulas):
             return value
         return FormulaCell(formula_text(moved, *target, book.sheet_name), value, needs_array(formula))
 
-    return [(sheet.name, [[write(sheet, r, c) for c in cols] for r in range(r0, r1 + 1)], names[sheet.id],
-             sheet.style_block(range(r0, r1 + 1), cols))
-            for sheet, (r0, r1), cols in parts]
+    made = []
+    for sheet, (r0, r1), cols in parts:
+        rows = range(r0, r1 + 1) if with_hidden else sheet.shown_rows(r0, r1)
+        shift = 0 if names[sheet.id] is None else 1
+        made.append((sheet.name, [[write(sheet, r, c) for c in cols] for r in rows], names[sheet.id], sheet.style_block(rows, cols),
+                     _filter_to_write(sheet, r0, cols, shift) if with_hidden and cols else None))
+    return made
