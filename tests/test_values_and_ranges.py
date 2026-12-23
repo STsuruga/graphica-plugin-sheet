@@ -90,11 +90,43 @@ def test_tile():
     assert ranges.tile([[1], [2]], 3, 1) == [[1], [2]]
 
 
-def test_series():
-    assert ranges.series(1, None, 3) == [1, 2, 3]
-    assert ranges.series(0.1, 0.2, 4) == [0.1, 0.2, 0.3, 0.4]
-    assert ranges.series(dt.datetime(2026, 12, 31), None, 2) == [dt.datetime(2026, 12, 31), dt.datetime(2027, 1, 1)]
-    assert ranges.series("a", None, 3) is None
+def test_arithmetic():
+    assert ranges.arithmetic(0.1, 0.1, 4) == [0.1, 0.2, 0.3, 0.4]
+    assert ranges.arithmetic(5, -2, 3) == [5, 3, 1]
+    assert ranges.arithmetic(dt.datetime(2026, 12, 31), 1, 2) == [dt.datetime(2026, 12, 31), dt.datetime(2027, 1, 1)]
+    assert ranges.arithmetic("a", 1, 3) is None
+
+
+@pytest.mark.parametrize("first,step,last,count", [
+    (0, 0.05, 1, 21), (0, 0.1, 0.35, 4), (10, -2, 1, 5), (0, 1, -1, 0), (0, 0, 5, 0), (3, 1, 3, 1),
+    (dt.datetime(2026, 12, 1), 7, dt.datetime(2026, 12, 31), 5),
+])
+def test_count_until(first, step, last, count):
+    assert ranges.count_until(first, step, last) == count
+
+
+D = dt.datetime
+
+
+@pytest.mark.parametrize("values,automatic,expected", [
+    ([5], False, [5, 5, 5]), ([1, 2], True, [3, 4, 5]), ([0, 0.05], True, [0.1, 0.15, 0.2]),
+    ([0.1, 0.2, 0.3], True, [0.4, 0.5, 0.6]), ([10, 8], True, [6, 4, 2]), ([4, 4], True, [4, 4, 4]),
+    (["a"], False, ["a"] * 3), (["試料1"], True, ["試料2", "試料3", "試料4"]), (["S08", "S09"], True, ["S10", "S11", "S12"]),
+    (["a1", "b1"], True, ["a2", "b2", "a3"]), ([1, "x"], False, [1, "x", 1]), ([True], False, [True] * 3), ([None, 1], False, [None, 1, None]),
+    ([D(2026, 12, 30)], True, [D(2026, 12, 31), D(2027, 1, 1), D(2027, 1, 2)]),
+    ([D(2026, 1, 1), D(2026, 1, 8)], True, [D(2026, 1, 15), D(2026, 1, 22), D(2026, 1, 29)]),
+])
+def test_dragging_continues_like_excel(values, automatic, expected):
+    assert ranges.continues(values) is automatic
+    assert ranges.extend(values, 3, automatic) == expected
+
+
+def test_extend_other_choices():
+    assert ranges.extend([5], 3, True) == [6, 7, 8]
+    assert ranges.extend([5], 2, True, backward=True) == [4, 3]
+    assert ranges.extend([1, 2], 3, False) == [1, 2, 1]
+    assert ranges.extend([1, 2, 4], 1, True) == [5.33333333333]   # Excel と同じ最小二乗の直線
+    assert ranges.extend(["x2"], 3, True, backward=True) == ["x1", "x0", "x1"]
 
 
 def test_statistics():

@@ -2,6 +2,7 @@
 import csv
 import datetime as dt
 import io
+import re
 
 from .values import full_text, is_number, parse_text
 
@@ -88,21 +89,89 @@ def tile(block, rows, cols):
     return [[block[r % height][c % width] for c in range(cols)] for r in range(rows)]
 
 
-def series(first, second, count):
-    """連番。2つ目があればその差、無ければ 1(日付は1日)ずつ増やす。続けられない値なら None。"""
-    if is_number(first):
-        step = second - first if is_number(second) else 1
+def arithmetic(first, step, count):
+    """first から step ずつ増やした count 個。日付なら step は日数か timedelta。続けられない値なら None。"""
+    if is_number(first) and is_number(step):
         if isinstance(first, float) or isinstance(step, float):
             # 足し続けると 0.30000000000000004 のような端数が出るので、15 桁に丸める
             return [float(f"{first + step * i:.15g}") for i in range(count)]
         return [first + step * i for i in range(count)]
     if isinstance(first, dt.datetime):
-        step = second - first if isinstance(second, dt.datetime) else dt.timedelta(days=1)
         try:
+            step = step if isinstance(step, dt.timedelta) else dt.timedelta(days=step)
             return [first + step * i for i in range(count)]
-        except OverflowError:
+        except (OverflowError, TypeError):
             return None
     return None
+
+
+def count_until(first, step, last):
+    """first から step ずつ増やして last を越えない個数。届かない向きなら 0。"""
+    distance = last - first
+    if isinstance(distance, dt.timedelta):
+        distance /= dt.timedelta(days=1)
+    if step == 0 or distance / step < 0:
+        return 0
+    return int(distance / step + 1e-9) + 1
+
+
+_NUMBERED = re.compile(r"(.*?)([0-9]+)", re.DOTALL)
+
+
+def _even_step(values):
+    """差がそろっていればその差、そろっていなければ None。"""
+    steps = [b - a for a, b in zip(values, values[1:])]
+    if isinstance(steps[0], dt.timedelta):
+        return steps[0] if len(set(steps)) == 1 else None
+    mean = (values[-1] - values[0]) / len(steps)
+    size = max(abs(v) for v in values)
+    if any(abs(step - mean) > 1e-9 * abs(mean) + 1e-14 * size for step in steps):
+        return None
+    return steps[0] if all(isinstance(v, int) for v in values) else float(f"{mean:.12g}")
+
+
+def _trend(values, count):
+    """差のそろわない数値は、Excel と同じく最小二乗の直線で延ばす。"""
+    n = len(values)
+    center, mean = (n - 1) / 2, sum(values) / n
+    slope = sum((i - center) * (v - mean) for i, v in enumerate(values)) / sum((i - center) ** 2 for i in range(n))
+    return [float(f"{mean + slope * (n + i - center):.12g}") for i in range(count)]
+
+
+def _numbered(text, amount):
+    """末尾の数字を amount だけ進めた文字(桁数は保つ)。"""
+    head, digits = _NUMBERED.fullmatch(text).groups()
+    return head + str(abs(int(digits) + amount)).zfill(len(digits))
+
+
+def continues(values):
+    """ドラッグしたとき、何もしなくても連続データになる並びか(Excel と同じ。数値1つはコピー)。"""
+    if all(is_number(v) for v in values):
+        return len(values) > 1
+    return all(isinstance(v, dt.datetime) for v in values) or \
+        any(isinstance(v, str) and _NUMBERED.fullmatch(v) for v in values)
+
+
+def extend(values, count, as_series, backward=False):
+    """values の続きを count 個。as_series でなければ同じ並びの繰り返し。backward は上や左へ延ばすとき(values は逆順)。"""
+    n, sign = len(values), -1 if backward else 1
+    if as_series and all(is_number(v) for v in values):
+        step = sign if n == 1 else _even_step(values)
+        return _trend(values, count) if step is None else arithmetic(values[0], step, n + count)[n:]
+    if as_series and all(isinstance(v, dt.datetime) for v in values):
+        step = dt.timedelta(days=sign) if n == 1 else _even_step(values)
+        made = None if step is None else arithmetic(values[0], step, n + count)
+        if made is not None:
+            return made[n:]
+    elif as_series:
+        matches = [_NUMBERED.fullmatch(v) if isinstance(v, str) else None for v in values]
+        if all(matches) and len({m.group(1) for m in matches}) == 1:
+            step = sign if n == 1 else _even_step([int(m.group(2)) for m in matches])
+            if step is not None:
+                return [_numbered(values[-1], step * (i + 1)) for i in range(count)]
+        return [_numbered(values[i % n], sign * (i // n + 1)) if matches[i % n] else values[i % n]
+                for i in range(count)]
+    return [values[i % n] for i in range(count)]
 
 
 def statistics(values):
