@@ -20,6 +20,7 @@ _ILLEGAL_XLSX = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 class FileError(Exception):
     """利用者に見せるメッセージを持つ。"""
+XLSX_MAX_ROWS, XLSX_MAX_COLUMNS = 1_048_576, 16_384
 
 
 @dataclass
@@ -211,6 +212,12 @@ def write_xlsx(path, tables):
     import openpyxl
     from openpyxl.cell import WriteOnlyCell
 
+    for name, rows, names in tables:  # openpyxl は越えても黙って書き、Excel で開けないファイルになる
+        height = len(rows) + (names is not None)
+        width = max([len(row) for row in rows] + [len(names or ())])
+        if height > XLSX_MAX_ROWS or width > XLSX_MAX_COLUMNS:
+            raise FileError(f"シート「{name}」は {height:,} 行 × {width:,} 列で、Excel の上限"
+                            f"({XLSX_MAX_ROWS:,} 行 × {XLSX_MAX_COLUMNS:,} 列)を越えています。csv か txt でエクスポートしてください。")
     book = openpyxl.Workbook(write_only=True)
     for name, rows, names in tables:
         sheet = book.create_sheet(name)

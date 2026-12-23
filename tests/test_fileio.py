@@ -79,3 +79,11 @@ def test_csv_for_excel(tmp_path):
     assert raw.startswith(b"\xef\xbb\xbf")
     lines = raw.decode("utf-8-sig").split("\r\n")
     assert lines[0] == "甲,乙,丙" and lines[2] == ",2026/01/02,TRUE" and lines[4].startswith("0.1,")
+
+
+@pytest.mark.parametrize("rows,names", [([[1] * 16385], None), ([[1]] * 1048576, ["x"])])
+def test_xlsx_over_the_excel_limit_is_refused(tmp_path, rows, names):
+    path = tmp_path / "big.xlsx"
+    with pytest.raises(fileio.FileError, match="上限"):
+        fileio.write_xlsx(str(path), [("one", rows, names)])
+    assert not path.exists()
