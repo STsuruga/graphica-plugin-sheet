@@ -7,19 +7,30 @@ PY=.venv/Scripts/python
 [ -x "$PY" ] || PY=python
 LOGS=$(mktemp -d)
 pids=()
-files=(tests/test_*.py)
-for f in "${files[@]}"; do
-  "$PY" -m pytest -q -p no:cacheprovider --basetemp="$LOGS/tmp_$(basename "$f" .py)" "$f" "$@" > "$LOGS/$(basename "$f").log" 2>&1 &
+# 「ファイル|-k の条件」。時間のかかるファイルは、条件とその逆の2つに分ける
+split="clicking or shift_click or pressing or keys_never"
+jobs=()
+for f in tests/test_*.py; do
+  if [ "$f" = tests/test_frozen.py ]; then
+    jobs+=("$f|$split" "$f|not ($split)")
+  else
+    jobs+=("$f|")
+  fi
+done
+for i in "${!jobs[@]}"; do
+  f="${jobs[$i]%%|*}"
+  "$PY" -m pytest -q -p no:cacheprovider --basetemp="$LOGS/tmp_$i" -k "${jobs[$i]#*|}" "$f" "$@" > "$LOGS/$i.log" 2>&1 &
   pids+=($!)
 done
 status=0
 for i in "${!pids[@]}"; do
-  log="$LOGS/$(basename "${files[$i]}").log"
+  log="$LOGS/$i.log"
+  f="${jobs[$i]%%|*}"
   if wait "${pids[$i]}"; then
-    echo "ok   ${files[$i]}: $(tail -1 "$log")"
+    echo "ok   $f: $(tail -1 "$log")"
   else
     status=1
-    echo "FAIL ${files[$i]}"
+    echo "FAIL $f"
     tail -60 "$log"
   fi
 done

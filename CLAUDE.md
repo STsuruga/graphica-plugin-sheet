@@ -20,11 +20,11 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
 
 ## 構成(data_sheet/)
 - Qt にも本体にも依存しない: address / values / workbook(データと履歴)/ ranges / fileio / storage /
-  styles(書式)/ arrange(並べ替え・検索・置換)
+  styles(書式)/ arrange(並べ替え・検索・置換)/ filters(フィルター)
 - 数式(どれも Qt 非依存): formula(読み取り・参照の付け替え)/ functions(演算子と関数)/ recalc(依存と再計算)/
   exchange(xlsx との受け渡し)。formula_edit は数式を打つ欄と数式バー(画面)。
 - frames(シートの範囲 → DataFrame)、links(データセットとの連動。状態は ok / conflict / dormant / broken)
-- 画面: grid(表)/ buttons / dialogs / find_bar / style_menus / window / taskbar(シートの窓をタスクバーに出す)
+- 画面: grid(表)/ buttons / dialogs / find_bar / filter_popup / style_menus / window / taskbar(シートの窓をタスクバーに出す)
 
 ### 壊しやすい約束
 - 数式は Column.formulas(行の id → Formula)、計算した値は Column.cells。値を読む側は数式を知らなくてよい。
@@ -38,6 +38,12 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
   書式と固定は保存データの追加の項目で、知らない版は読み飛ばす(FORMAT は上げない)。
 - 並べ替えは、行を丸ごと動かせるときは行の id ごと動かす(SortRows。本体のマスクが同じ行に付いていく)。
   範囲の外に値があるときは中身だけを書き換え(SortCells)、Change.moved を見て links が本体のマスクを付け替える。
+- フィルターは Sheet.filter(条件)と Sheet.hidden(隠した行の id)。条件をかけるのは set_filter のときだけで、値を直しても変わらない。
+  グラフには見えている行だけを渡す(frames.build_frame。ユーザーの決定)。列の型は隠れた行も含めて決める。
+  本体で足した列の、隠れた行の値は Link.aside によけておき、また見せたときに戻す。
+- 行の範囲を書き換える操作は、sheet.shown_rows / shown_from で隠れた行を飛ばす(window._put)。離れた行を1つずつの
+  コマンドにすると、5万行で数十秒かかる(DeleteRows は runs でまとめて渡す)。
+- フィルターの小窓は Qt.Popup にしない(日本語の入力がうまく動かない)。
 - 表示形式は styles.normalized を通したものだけを持つ。Excel は読めない形が1つでもあると、ファイルを丸ごと開けない
   (0.0 nm は 0.0 "nm" にする)。よくある形は styles._quick が作る。functions の TEXT と同じ結果になること(テストあり)。
 - 日本語版 Excel は日付の形を番号だけで保存し、openpyxl は知らない(fileio._LOCAL_DATES で補う)。
@@ -70,8 +76,8 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
 - 入れない: グラフ、マクロ、ピボット、スピル配列数式、外部ブック参照、図形・画像。2D グリッドは v1.0 に入れない
 
 ## 現状
-- `feat/v1.0`: 書式、並べ替え、検索・置換、行と列の固定を実装。残りはフィルタ(絞り込んだままプロットしたときの動きをユーザーと決めてから)。
-- `main` は v0.2(数式あり。2026-12-24 に合流、未リリース)。数式の無い v0.1 はタグ `before-formulas`。
+- `feat/filter`: フィルターを実装。ユーザーが試用版で確かめてから main に合流する。これで v1.0 の機能はそろう。
+- `main` は書式、並べ替え、検索・置換、行と列の固定まで(2026-12-24 に合流、未リリース)。数式の無い v0.1 はタグ `before-formulas`。
   v0.1 だけを先に出すことになったら、このタグから枝を作る。
 - v0.2 の関数は、本物の Excel 16 に 550 式を計算させて突き合わせた(違いは 16 桁目以降の丸めなど数件)。
 - v0.1 を実装済み、未リリース。プラグイン API 2.3 は本体に入った(STsuruga/Graphica#170、2026-12-23 にマージ)。それを含む版のリリース待ち。
