@@ -186,3 +186,50 @@ def test_restored_columns_are_as_long_as_the_sheet():
     book.undo()
     book.undo()
     assert {len(column.cells) for column in sheet.columns} == {grown}
+
+
+def test_deleting_scattered_rows_is_the_same_as_one_by_one():
+    """まとめて消しても、1行ずつ下から消すのと同じ(値・参照・連動の範囲・フィルター)。元に戻すと全部戻る。"""
+    import random
+
+    from data_sheet import storage
+    from data_sheet.filters import Filter
+    from data_sheet.workbook import Link, LinkColumn
+    rng = random.Random(3)
+
+    def build(seed):
+        r = random.Random(seed)
+        book = Workbook()
+        sheet = book.active
+        book.run(SetCells(sheet.id, 0, 0, [[i, i * 10] for i in range(12)]))
+        for row in range(12):
+            a, b = r.randrange(12), r.randrange(12)
+            text = r.choice([f"=A{a + 1}", f"=$A${a + 1}+1", f"=SUM(A{min(a, b) + 1}:A{max(a, b) + 1})", "=SUM(A:A)"])
+            book.run(SetCells(sheet.id, row, 2, [[book.read_formula(text, row, 2)]]))
+        a, b = sorted((r.randrange(12), r.randrange(12)))
+        book.links.append(Link("d", sheet.id, [LinkColumn(0, "A")], a, r.choice([None, b]), r.choice([None, 0, a])))
+        sheet.filter = Filter(a, r.choice([None, b]), (0, 1))
+        return book, sheet
+
+    def look(book, sheet):
+        return [[sheet.cell(r, c) for c in range(3)] for r in range(sheet.row_count)], sheet.row_ids[:], sheet.filter, \
+            [book.text_of(f, r, 2) if (f := sheet.formula(r, 2)) else None for r in range(sheet.row_count)], \
+            book.links[0].row_state(), json_of(book)
+
+    def json_of(book):
+        data = storage.to_data(book)
+        return {**data, "sheets": [{k: v for k, v in s.items() if k != "next_row"} for s in data["sheets"]]}
+
+    for seed in range(150):
+        rows = sorted(rng.sample(range(12), rng.randrange(1, 12)))
+        runs = []
+        for row in rows:
+            runs = runs[:-1] + [(runs[-1][0], runs[-1][1] + 1)] if runs and sum(runs[-1]) == row else [*runs, (row, 1)]
+        (one, sheet1), (many, sheet2) = build(seed), build(seed)
+        before = look(many, sheet2)
+        for row in reversed(rows):
+            one.run(DeleteRows(sheet1.id, row, 1))
+        many.run(DeleteRows(sheet2.id, runs=runs))
+        assert look(many, sheet2) == look(one, sheet1), (seed, rows)
+        many.undo()
+        assert look(many, sheet2) == before, (seed, rows)

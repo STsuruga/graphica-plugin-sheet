@@ -455,7 +455,7 @@ class Engine:
     def recalculate(self, changes):
         """changes(workbook.Change の並び)のあとの再計算。値の変わったセルを Change の並びで返す。"""
         from .workbook import Change
-        if not any(change.kind not in ("names", "styles") for change in changes):
+        if not any(change.kind not in ("names", "styles", "filter") for change in changes):
             return []
         structural = any(change.kind in ("rows", "columns", "sheets", "formulas") for change in changes)
         if structural or self._groups is None:

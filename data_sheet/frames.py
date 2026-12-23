@@ -38,7 +38,11 @@ def to_series(values, index=None):
 
 def _lost_texts(values):
     """欠損を表す決まり文句は、文字が混ざったとは数えない。"""
-    return sum(isinstance(v, str) and v.strip().lower() not in _MISSING_WORDS for v in values)
+    return sum(isinstance(v, str) and not _is_missing_word(v) for v in values)
+
+
+def _is_missing_word(value):
+    return isinstance(value, str) and value.strip().lower() in _MISSING_WORDS
 
 
 def raw_series(values, index=None):
@@ -100,6 +104,10 @@ def row_range(sheet, link):
 def build_frame(sheet, link):
     start, end = row_range(sheet, link)
     index = pd.Index(sheet.row_ids[start:end], dtype="int64")
+    # 列の型は全部の行で決め、隠れている行はその後で除く(絞り込むだけで、数値の列が文字の列に変わらないように)
+    shown = None if not sheet.hidden else ~index.isin(sheet.hidden)
+    if shown is not None and shown.all():
+        shown = None
     names, series, missing, lost = [], [], [], 0
     for position, link_column in enumerate(link.columns):
         title = title_of(sheet, link_column, link.header_row)
@@ -121,8 +129,13 @@ def build_frame(sheet, link):
             continue
         data, lost_here = to_series(cells, index)
         series.append(data)
+        if shown is not None and lost_here:
+            lost_here = sum(gone and see and value is not None and not _is_missing_word(value)
+                            for value, gone, see in zip(cells, data.isna(), shown))
         lost += lost_here
     df = pd.DataFrame({n: s for n, s in zip(names, series) if s is not None}, index=index)
+    if shown is not None:
+        df = df[shown]
     return LinkFrame(df, names, lost, missing)
 
 

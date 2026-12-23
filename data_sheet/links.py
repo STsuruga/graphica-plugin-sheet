@@ -5,6 +5,7 @@
 """
 import logging
 
+import pandas as pd
 from graphica.plugin import Dataset
 
 from .frames import build_frame, different_rows, raw_series, title_of, to_series
@@ -140,7 +141,7 @@ class LinkManager:
     def _touches(self, link, change):
         if change.sheet_id != link.sheet_id:
             return False
-        if change.kind in ("sheets", "rows", "columns"):
+        if change.kind in ("sheets", "rows", "columns", "filter"):
             return True
         sheet = self.book.sheet(link.sheet_id)
         if sheet is None:
@@ -209,9 +210,18 @@ class LinkManager:
                 taken.add(name)
                 carried[column] = name
         new_df = frame.df.copy()
+        aside, link.aside = link.aside, {}
+        away = [i for i in self.book.sheet(link.sheet_id).row_ids if i in self.book.sheet(link.sheet_id).hidden]
         for column, name in carried.items():
             source = old_df[column]
-            new_df[name] = source.reindex(new_df.index) if source.index.is_unique else None
+            if source.index.is_unique:
+                source = _joined(source, aside.get(str(column)))
+                new_df[name] = source.reindex(new_df.index)
+                kept = source.reindex([i for i in away if i in source.index]).dropna()
+                if len(kept):
+                    link.aside[str(name)] = {int(i): from_foreign(v) for i, v in kept.items()}
+            else:
+                new_df[name] = None
         renames = {**linked, **carried}
         order = [renames[c] for c in old_df.columns if c in renames]
         new_df = new_df[order + [c for c in new_df.columns if c not in order]]
@@ -452,6 +462,20 @@ class LinkManager:
         for row in sorted(removed - blanked, reverse=True):
             commands.append(DeleteRows(sheet.id, row, 1))
         return commands
+
+
+def _joined(source, values):
+    """source に、よけておいた行の値 {行の id: 値} を足した列。"""
+    values = {i: v for i, v in (values or {}).items() if i not in source.index}
+    if not values:
+        return source
+    extra = pd.Series(list(values.values()), index=list(values))
+    if source.dtype.kind in "fiub":
+        try:
+            extra = extra.astype(source.dtype)  # 無限大は文字で控えているので、ここで数値に戻る
+        except ValueError:
+            pass
+    return pd.concat([source, extra]) if len(source) else extra
 
 
 class _ExtendLink:
