@@ -353,11 +353,11 @@ def test_make_series_by_count_and_by_stop_value(make, monkeypatch):
     assert column(w, 0) == [0.1, 0.2, 0.3] and "A1:A3" in seen[0]
 
     def by_stop(dialog):
-        assert dialog.start_edit.text() == "1" and dialog.right_radio.isChecked() is False
+        assert dialog.start_edit.text() == "1" and dialog.right_choice.isChecked() is False
         dialog.step_edit.setText("-0.5")
         dialog.stop_edit.setText("0")
-        dialog.stop_radio.setChecked(True)
-        dialog.right_radio.setChecked(True)
+        dialog.stop_choice.setChecked(True)
+        dialog.right_choice.setChecked(True)
         assert "上書き" in dialog.summary.text()
 
     accept(monkeypatch, dialogs.SeriesDialog, by_stop)
@@ -375,7 +375,7 @@ def test_series_dialog_checks_input(make, start, step, stop, ok):
     dialog = dialogs.SeriesDialog(w.sheet, 0, 0, None, None, 10, False, w)
     dialog.start_edit.setText(start)
     dialog.step_edit.setText(step)
-    dialog.stop_radio.setChecked(True)
+    dialog.stop_choice.setChecked(True)
     dialog.stop_edit.setText(stop)
     assert dialog.buttons.button(dialogs.QDialogButtonBox.StandardButton.Ok).isEnabled() is ok
 
@@ -456,11 +456,11 @@ def test_plot_dialog_can_merge_the_columns(make, monkeypatch, no_boxes):
     w = make([["t", "a", "b"], [0, 1, 2], [1, 3, 4]])
 
     def change(dialog):
-        assert dialog.split_radio.isChecked() and "2 個" in dialog.summary.text()
-        dialog.merge_radio.setChecked(True)
+        assert dialog.split_choice.isChecked() and "2 個" in dialog.summary.text()
+        dialog.merge_choice.setChecked(True)
         assert "1 個" in dialog.summary.text() and "「a」" in dialog.hint.text()
         dialog.role_combos[2].setCurrentIndex(dialog.role_combos[2].findData("-"))
-        assert not dialog.merge_radio.isEnabled() and not dialog.is_merged()   # Y が1列なら選ぶ意味が無い
+        assert not dialog.merge_choice.isEnabled() and not dialog.is_merged()   # Y が1列なら選ぶ意味が無い
         dialog.role_combos[2].setCurrentIndex(dialog.role_combos[2].findData("y"))
 
     accept(monkeypatch, dialogs.PlotDialog, change)
@@ -624,3 +624,26 @@ def test_add_button_sits_next_to_the_last_tab(make):
         w.add_sheet()
     QApplication.processEvents()
     assert w.add_button.geometry().right() < w.address_label.geometry().left() + 1 and w.width() < 1200
+
+
+def test_plot_dialog_does_not_move_when_the_choice_changes(make):
+    w = make([["t", "とても長い名前の電流の列 (mA/cm2)", "b"], [0, 1, "x"], [1, 3, 4]])
+    dialog = dialogs.PlotDialog(w.sheet, [0, 1, 2], 0, None, w)
+    dialog.resize(dialog.minimumWidth(), 420)
+    dialog.show()
+    places = []
+    for button in (dialog.split_choice, dialog.merge_choice):
+        button.click()
+        QApplication.processEvents()
+        places.append((dialog.link_check.geometry(), dialog.hint.geometry(), dialog.size()))
+        assert dialog.hint.sizeHint().width() <= dialog.hint.width()
+    assert places[0] == places[1]
+    dialog.close()
+
+
+def test_export_dialog_scope(make):
+    dialog = dialogs.ExportDialog("CV", None, 1, False)
+    assert dialog.scope() == "sheet" and not dialog.scope_buttons["selection"].isEnabled()
+    dialog = dialogs.ExportDialog("CV", "A1:B2", 2, False)
+    dialog.scope_buttons["all"].click()
+    assert dialog.scope() == "all" and not dialog.scope_buttons["sheet"].isChecked()

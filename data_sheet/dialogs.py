@@ -3,16 +3,19 @@ import datetime as dt
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QRadioButton, QSpinBox, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QSizePolicy, QSpinBox, QStackedWidget, QTableWidget,
+    QTableWidgetItem, QVBoxLayout,
 )
 
 from . import fileio, frames, links, ranges
 from .address import column_letters, range_label
-from .buttons import IconButton
+from .buttons import IconButton, SegmentedChoice
 from .values import display_text, edit_text, full_text, is_number, parse_text
 
+_SUMMARY_LINES = 3  # 文の長さが変わっても上の欄が動かないよう、空けておく行数
+_HINT_TITLE = 12    # 説明に出す列名の長さ
+_MERGED_HINT = "「{}」を描きます。ほかの列は、プロパティの「Y軸の列」で切り替えます。"
 STATE_TEXT = {
     links.OK: "連動中",
     links.CONFLICT: "一時停止中(シートとグラフで値が違う)",
@@ -47,6 +50,7 @@ class PlotDialog(QDialog):
     def __init__(self, sheet, cols, first_row, last_row, parent=None):
         super().__init__(parent)
         self.setWindowTitle("選択範囲をプロット")
+        self.setMinimumWidth(520)
         self.resize(560, 420)
         self.sheet, self.cols = sheet, list(cols)
         self.first_row, self.last_row = first_row, last_row
@@ -77,15 +81,14 @@ class PlotDialog(QDialog):
         choice = QHBoxLayout()
         choice.addWidget(QLabel("データセット"))
         choice.addSpacing(8)
-        self.split_radio, self.merge_radio = QRadioButton("列ごとに分ける"), QRadioButton("1つにまとめる")
-        for radio in (self.split_radio, self.merge_radio):
-            choice.addWidget(radio)
+        segments = SegmentedChoice(["列ごとに分ける", "1つにまとめる"])
+        self.split_choice, self.merge_choice = segments.buttons
+        choice.addWidget(segments)
         choice.addStretch(1)
         layout.addLayout(choice)
-        self.split_radio.setChecked(True)
-        self.merge_radio.toggled.connect(self._refresh)
-        self.hint = QLabel()
-        self.hint.setWordWrap(True)
+        self.merge_choice.toggled.connect(self._refresh)
+        self.hint = QLabel()  # 選ぶたびに下がずれないよう、いつも1行に収まる幅をとる
+        self.hint.setMinimumWidth(self.fontMetrics().horizontalAdvance(_MERGED_HINT.format("あ" * _HINT_TITLE)) + 8)
         layout.addWidget(self.hint)
 
         self.link_check = QCheckBox("シートと連動する(シートの編集をグラフに反映)")
@@ -93,6 +96,8 @@ class PlotDialog(QDialog):
         layout.addWidget(self.link_check)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
+        self.summary.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.summary.setMinimumHeight(self.fontMetrics().lineSpacing() * _SUMMARY_LINES)
         layout.addWidget(self.summary)
         self.buttons = _buttons(self, "プロット")
         layout.addWidget(self.buttons)
@@ -107,7 +112,7 @@ class PlotDialog(QDialog):
         return [combo.currentData() for combo in self.role_combos]
 
     def is_merged(self):
-        return self.merge_radio.isChecked() and self.roles().count(frames.Y) > 1
+        return self.merge_choice.isChecked() and self.roles().count(frames.Y) > 1
 
     def make_links(self):
         header = self.first_row if self.header_check.isChecked() else None
@@ -131,13 +136,13 @@ class PlotDialog(QDialog):
             sample = [display_text(v) for v in self.sheet.columns[col].cells[first:end] if v is not None][:4]
             self.table.item(row, 3).setText(", ".join(sample) or "(空)")
         several = self.roles().count(frames.Y) > 1
-        self.split_radio.setEnabled(several)
-        self.merge_radio.setEnabled(several)
+        self.split_choice.setEnabled(several)
+        self.merge_choice.setEnabled(several)
         made = self.make_links()
         if self.is_merged():
             title = frames.title_of(self.sheet, made[0].columns[1], made[0].header_row)
-            self.hint.setText(f"グラフに描くのは「{title}」の1本です。ほかの列も中に入り、"
-                              "Graphica のプロパティの「Y軸の列」で切り替えられます。")
+            title = title if len(title) <= _HINT_TITLE else title[:_HINT_TITLE - 1] + "…"
+            self.hint.setText(_MERGED_HINT.format(title))
         else:
             self.hint.setText("Y の列ごとに1つ作ります。Y は、左にあるいちばん近い X と組みます。")
         lost = sum(frames.build_frame(self.sheet, link).lost for link in made)
@@ -209,16 +214,19 @@ class ExportDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("エクスポート")
         layout = QVBoxLayout(self)
-        self.scope_buttons = {
-            self.SHEET: QRadioButton(f"今のシート({sheet_name})"),
-            self.SELECTION: QRadioButton(f"選んだ範囲({selection_text or 'なし'})"),
-            self.ALL: QRadioButton(f"全部のシート({sheet_count} 枚、xlsx だけ)"),
-        }
-        for button in self.scope_buttons.values():
-            layout.addWidget(button)
+        segments = SegmentedChoice(["今のシート", "選んだ範囲", "全部のシート"])
+        self.scope_buttons = dict(zip((self.SHEET, self.SELECTION, self.ALL), segments.buttons))
+        layout.addWidget(segments)
+        detail = QLabel()
+        details = {self.SHEET: sheet_name, self.SELECTION: selection_text or "",
+                   self.ALL: f"{sheet_count} 枚のシート(xlsx だけ)"}
+        for key, button in self.scope_buttons.items():
+            button.toggled.connect(lambda on, text=details[key]: on and detail.setText(text))
+        detail.setText(details[self.SHEET])
+        layout.addWidget(detail)
+        layout.addSpacing(6)
         self.scope_buttons[self.SELECTION].setEnabled(selection_text is not None)
         self.scope_buttons[self.ALL].setEnabled(sheet_count > 1)
-        self.scope_buttons[self.SHEET].setChecked(True)
         self.names_check = QCheckBox("列名を1行目に入れる")
         self.names_check.setChecked(has_names)
         layout.addWidget(self.names_check)
@@ -336,42 +344,37 @@ class SeriesDialog(QDialog):
         self.step_edit.setToolTip("日付から始めるときは日数")
         form.addRow("開始値", self.start_edit)
         form.addRow("増加値", self.step_edit)
-        self.count_radio, self.stop_radio = QRadioButton("個数"), QRadioButton("終了値")
+        ends = SegmentedChoice(["個数", "終了値"])
+        self.count_choice, self.stop_choice = ends.buttons
         self.count_spin = QSpinBox()
         self.count_spin.setRange(1, self.MAX_COUNT)
         self.count_spin.setValue(count)
         self.stop_edit = QLineEdit()
         self.stop_edit.setPlaceholderText("この値を越えない所まで")
-        form.addRow(self.count_radio, self.count_spin)
-        form.addRow(self.stop_radio, self.stop_edit)
-        directions = QWidget()
-        row_layout = QHBoxLayout(directions)
-        row_layout.setContentsMargins(0, 0, 0, 0)
-        self.down_radio, self.right_radio = QRadioButton("下へ"), QRadioButton("右へ")
-        for radio in (self.down_radio, self.right_radio):
-            row_layout.addWidget(radio)
-        row_layout.addStretch(1)
+        fields = QStackedWidget()
+        fields.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        for field in (self.count_spin, self.stop_edit):
+            fields.addWidget(field)
+        self.stop_choice.toggled.connect(lambda on: fields.setCurrentIndex(int(on)))
+        end_row = QHBoxLayout()
+        end_row.addWidget(ends)
+        end_row.addWidget(fields, 1)
+        form.addRow("終わり方", end_row)
+        directions = SegmentedChoice(["下へ", "右へ"])
+        self.down_choice, self.right_choice = directions.buttons
+        self.right_choice.setChecked(horizontal)
         form.addRow("向き", directions)
         layout.addLayout(form)
-        self._groups = []
-        for pair in ((self.count_radio, self.stop_radio), (self.down_radio, self.right_radio)):
-            group = QButtonGroup(self)
-            for radio in pair:
-                group.addButton(radio)
-            self._groups.append(group)
-        self.count_radio.setChecked(True)
-        (self.right_radio if horizontal else self.down_radio).setChecked(True)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
+        self.summary.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.summary.setMinimumHeight(self.fontMetrics().lineSpacing() * _SUMMARY_LINES)
         layout.addWidget(self.summary)
         layout.addStretch(1)
         self.buttons = _buttons(self, "作成")
         layout.addWidget(self.buttons)
-        # 書き始めた方が選ばれるようにする
-        self.stop_edit.textEdited.connect(lambda _text: self.stop_radio.setChecked(True))
-        self.count_spin.valueChanged.connect(lambda _value: self.count_radio.setChecked(True))
         for signal in (self.start_edit.textChanged, self.step_edit.textChanged, self.stop_edit.textChanged,
-                       self.count_spin.valueChanged, self.count_radio.toggled, self.down_radio.toggled):
+                       self.count_spin.valueChanged, self.count_choice.toggled, self.down_choice.toggled):
             signal.connect(self._refresh)
         self.start_edit.selectAll()
         self._refresh()
@@ -380,7 +383,7 @@ class SeriesDialog(QDialog):
         return self._values
 
     def is_horizontal(self):
-        return self.right_radio.isChecked()
+        return self.right_choice.isChecked()
 
     def _make(self):
         """(値の並び, 作れない理由)。"""
@@ -390,7 +393,7 @@ class SeriesDialog(QDialog):
         if not is_number(step):
             return [], "増加値に数値を入れてください。"
         count = self.count_spin.value()
-        if self.stop_radio.isChecked():
+        if self.stop_choice.isChecked():
             last = parse_text(self.stop_edit.text())
             if not (is_number(last) and is_number(first)) and \
                     not (isinstance(last, dt.datetime) and isinstance(first, dt.datetime)):

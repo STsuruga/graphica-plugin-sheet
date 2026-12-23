@@ -5,7 +5,7 @@ from graphica.plugin import ui
 from PySide6.QtCore import QByteArray, QEvent, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QPushButton, QSizePolicy, QWidget
 
 _ICONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
 _SIZE = 16
@@ -83,6 +83,56 @@ class IconButton(QPushButton):
             f"QPushButton:focus {{ border-color: {ui.theme_color('accent')}; }}"
             f"QPushButton:disabled {{ color: {ui.theme_color('text_muted')}; }}")
         self.setIcon(load_icon(self._icon_name, icon))
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.PaletteChange):
+            self._apply_colors()
+
+
+class SegmentedChoice(QWidget):
+    """1つだけ選ぶ、つながった切り替えボタン。buttons は渡した文字の順(isChecked / setChecked / toggled を使う)。"""
+
+    def __init__(self, texts, parent=None):
+        super().__init__(parent)
+        self._colors = None
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setObjectName("segmentedChoice")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(3, 3, 3, 3)
+        layout.setSpacing(2)
+        self._group = QButtonGroup(self)
+        self.buttons = []
+        for text in texts:
+            button = QPushButton(text)
+            button.setCheckable(True)
+            button.setAutoDefault(False)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._group.addButton(button)
+            layout.addWidget(button)
+            self.buttons.append(button)
+        self.buttons[0].setChecked(True)
+        self._apply_colors()
+
+    def _apply_colors(self):
+        dark = QColor(ui.theme_color("surface")).lightness() < 128
+        track, hover, chosen = (0.12, 0.22, 0.36) if dark else (0.20, 0.10, 0)
+        colors = [mix("text_secondary", "surface", amount) for amount in (track, hover, chosen)]
+        colors += [ui.theme_color(name) for name in ("text_secondary", "accent_fg", "text_muted", "accent")]
+        if colors == self._colors:
+            return
+        self._colors = colors  # setStyleSheet も changeEvent を呼ぶので、先に覚える
+        track, hover, chosen, text, chosen_text, muted, focus = colors
+        self.setStyleSheet(
+            f"#segmentedChoice {{ background: {track}; border-radius: 8px; }}"
+            f"QPushButton {{ background: transparent; color: {text}; border: 1px solid transparent; border-radius: 6px;"
+            f" padding: 0 14px; min-height: 24px; max-height: 24px; font-weight: 400; }}"
+            f"QPushButton:hover:enabled {{ background: {hover}; }}"
+            f"QPushButton:checked {{ background: {chosen}; color: {chosen_text}; }}"
+            f"QPushButton:checked:hover {{ background: {chosen}; }}"
+            f"QPushButton:focus {{ border-color: {focus}; }}"
+            f"QPushButton:disabled {{ color: {muted}; }}")
 
     def changeEvent(self, event):
         super().changeEvent(event)
