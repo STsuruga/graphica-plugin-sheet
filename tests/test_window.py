@@ -586,7 +586,7 @@ def test_buttons_have_icons_that_follow_the_theme(make, monkeypatch):
     from data_sheet.buttons import IconButton
     w = make()
     buttons = w.findChildren(IconButton)
-    assert len(buttons) == 9 and all(not b.icon().isNull() for b in buttons)
+    assert len(buttons) == 21 and all(not b.icon().isNull() for b in buttons)
 
     def pixels(button):
         return button.icon().pixmap(button.iconSize()).toImage()

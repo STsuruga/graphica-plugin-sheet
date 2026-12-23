@@ -55,7 +55,7 @@ class IconButton(QPushButton):
 
     def __init__(self, text, icon_name, slot, role="tonal", tool_tip="", parent=None):
         super().__init__(text, parent)
-        self._icon_name, self._role, self._colors = icon_name, role, None
+        self._icon_name, self._role, self._colors, self._on = icon_name, role, None, False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setIconSize(QSize(_SIZE + _GAP, _SIZE))
         self.setAutoDefault(False)
@@ -65,19 +65,28 @@ class IconButton(QPushButton):
 
     def set_face(self, text, icon_name):
         self.setText(text)
-        self._icon_name = icon_name
-        self.setIcon(load_icon(icon_name, self._colors[-1]))
+        self._icon_name, self._colors = icon_name, None
+        self._apply_colors()
+
+    def set_on(self, on):
+        """入っている(太字など)ことを、地の色で見せる。"""
+        self._on = on
+        self._apply_colors()
 
     def _apply_colors(self):
         colors = _look(self._role)
+        if self._on:
+            colors = (mix("accent", "surface", 0.24), mix("accent", "surface", 0.32), mix("accent", "surface", 0.40),
+                      ui.theme_color("accent_fg"), ui.theme_color("accent_fg"))
         if colors == self._colors:
             return
         self._colors = colors  # setStyleSheet も changeEvent を呼ぶので、先に覚える
         base, hover, pressed, text, icon = colors
+        padding = "0 11px 0 9px" if self.text() else f"0 {8 - _GAP}px 0 8px"  # 絵だけのときは真ん中に置く
         weight = 600 if self._role in ("primary", "soft_main") else 400
         self.setStyleSheet(
             f"QPushButton {{ background: {base}; color: {text}; border: 1px solid {base}; border-radius: 6px;"
-            f" padding: 0 11px 0 9px; min-height: 26px; max-height: 26px; font-weight: {weight}; }}"
+            f" padding: {padding}; min-height: 26px; max-height: 26px; font-weight: {weight}; }}"
             f"QPushButton:hover {{ background: {hover}; border-color: {hover}; }}"
             f"QPushButton:pressed {{ background: {pressed}; border-color: {pressed}; }}"
             f"QPushButton:focus {{ border-color: {ui.theme_color('accent')}; }}"

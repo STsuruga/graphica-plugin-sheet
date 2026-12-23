@@ -327,6 +327,65 @@ class DatasetsDialog(QDialog):
         return [item.data(Qt.ItemDataRole.UserRole) for item in self.list.selectedItems()]
 
 
+class SortDialog(QDialog):
+    """並べ替えの基準を、優先する順に3つまで決める。"""
+    LEVELS = ("最優先", "2番目", "3番目")
+
+    def __init__(self, sheet, rect, col, heading, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("並べ替え")
+        self.setMinimumWidth(400)
+        self.sheet, self.rect = sheet, rect
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(f"範囲: {range_label(*rect)}"))
+        self.heading_check = QCheckBox("先頭の行は見出しなので動かさない")
+        self.heading_check.setChecked(heading)
+        self.heading_check.setEnabled(rect[2] > rect[0])
+        layout.addWidget(self.heading_check)
+        form = QFormLayout()
+        self.combos, self.descending = [], []
+        for number, name in enumerate(self.LEVELS):
+            combo = QComboBox()
+            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            order = SegmentedChoice(["昇順", "降順"])
+            row = QHBoxLayout()
+            row.addWidget(combo, 1)
+            row.addWidget(order)
+            form.addRow(name, row)
+            self.combos.append(combo)
+            self.descending.append(order.buttons[1])
+            if number:
+                combo.addItem("(なし)", None)
+                order.setEnabled(False)
+                combo.currentIndexChanged.connect(lambda index, o=order: o.setEnabled(index > 0))
+            for c in range(rect[1], rect[3] + 1):
+                combo.addItem("", c)
+        self.combos[0].setCurrentIndex(col - rect[1])
+        layout.addLayout(form)
+        layout.addStretch(1)
+        self.buttons = _buttons(self, "並べ替え")
+        layout.addWidget(self.buttons)
+        self.heading_check.toggled.connect(self._show_names)
+        self._show_names()
+
+    def _show_names(self):
+        for combo in self.combos:
+            for index in range(combo.count()):
+                col = combo.itemData(index)
+                if col is not None:
+                    name = display_text(self.sheet.cell(self.rect[0], col)) if self.heading_check.isChecked() else ""
+                    name = name or self.sheet.column_name(col)
+                    combo.setItemText(index, f"{column_letters(col)}列" + (f"  {name[:30]}" if name else ""))
+
+    def keys(self):
+        """[(列, 降順か)]。同じ列は、先に選んだ方だけ。"""
+        keys = {}
+        for combo, descending in zip(self.combos, self.descending):
+            if combo.currentData() is not None:
+                keys.setdefault(combo.currentData(), descending.isChecked())
+        return list(keys.items())
+
+
 class SeriesDialog(QDialog):
     """開始値・増加値と、個数か終了値から連続データを作る。入る値と範囲を、決める前に見せる。"""
     MAX_COUNT = 1_000_000
