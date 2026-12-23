@@ -12,7 +12,7 @@ from .values import display_text, full_text
 
 STATE_TEXT = {
     links.OK: "連動中",
-    links.CONFLICT: "一時停止中(Graphica 側で編集された)",
+    links.CONFLICT: "一時停止中(シートとグラフで値が違う)",
     links.DORMANT: "休止中(データセットかシートが無い)",
     links.BROKEN: "停止中(シートから列か行が消えた)",
 }

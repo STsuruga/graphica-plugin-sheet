@@ -104,8 +104,8 @@ class SheetWindow(QWidget):
             widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             widget.customContextMenuRequested.connect(slot)
 
-        self.conflict_bar = NoticeBar((("シートに反映", "download", self._take_conflict),
-                                       ("シートの値に戻す", "arrow-back-up", self._restore_conflict),
+        self.conflict_bar = NoticeBar((("グラフの値を使う", "chart-line", self._take_conflict),
+                                       ("シートの値を使う", "table", self._restore_conflict),
                                        ("連動を解除", "unlink", self._cut_conflict)), self)
         self.stale_bar = NoticeBar((("閉じる", "x", lambda: self.manager.dismiss_stale()),), self, recommend=False)
         self.locked_bar = NoticeBar((), self)
@@ -345,7 +345,7 @@ class SheetWindow(QWidget):
         if conflicts:
             ds = self.manager.dataset(conflicts[0])
             others = f"(ほか {len(conflicts) - 1} 件)" if len(conflicts) > 1 else ""
-            text = f"「{ds.name}」が Graphica 側で編集されたため、連動を一時停止しています。{others}"
+            text = f"「{ds.name}」の値がシートとグラフで違います。どちらを使いますか?{others}"
         self.conflict_bar.set_text(text)
         stale = self.manager.stale_results()
         self.stale_bar.set_text(
@@ -358,7 +358,7 @@ class SheetWindow(QWidget):
             problem = self.manager.take_into_sheet(conflicts[0])
             if problem:
                 QMessageBox.information(self, WINDOW_TITLE,
-                                        f"{problem}\n「シートの値に戻す」か「連動を解除」を選んでください。")
+                                        f"{problem}\n「シートの値を使う」か「連動を解除」を選んでください。")
 
     def _restore_conflict(self):
         conflicts = self.manager.conflicts()

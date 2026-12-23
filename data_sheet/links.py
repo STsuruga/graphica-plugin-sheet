@@ -352,10 +352,10 @@ class LinkManager:
             return "データセットかシートがありません。"
         df = ds.df
         if not df.index.is_unique or df.index.dtype.kind not in "iu":
-            return "本体側の表の行の番号が変わっているため、取り込めません。"
+            return "グラフ側の表の行の番号が変わっているため、グラフの値は使えません。"
         sources = self._source_columns(link, df)
         if sources is None:
-            return "本体側の表の列の構成が変わっているため、取り込めません。"
+            return "グラフ側の表の列の構成が変わっているため、グラフの値は使えません。"
         commands = self._take_commands(link, sheet, df, sources, *self._snapshots[link.dataset_id])
         for column, source in zip(link.columns, sources):
             column.name = source
@@ -363,7 +363,7 @@ class LinkManager:
         self.states[link.dataset_id] = OK
         self._snapshots.pop(link.dataset_id, None)
         if commands:
-            self.book.run(Group(commands, "本体の変更の取り込み"))
+            self.book.run(Group(commands, "グラフの値を使う"))
         self.push([link])
         self.reconcile()
         self.on_state()

@@ -14,7 +14,8 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
   薄い面+灰色のアイコンで示し、濃い塗り(primary)は1つの画面に1つだけ(プロット)。
 - アイコンは Tabler Icons(MIT)を icons/ に同梱する。本体の icon_utils は内部なので使わない。
 - ウィンドウ(トップレベル)に `_toast` という名前を持たせない。本体の show_toast が同じ名前の属性を使う。
-- 画面の言い方は本体と Excel にそろえる(エクスポート、列名、連動)。
+- 画面の言い方は本体と Excel にそろえる(エクスポート、列名、連動)。値が食い違ったときの選択肢は、
+  操作の向き(反映・戻す)ではなく残る側で言う(グラフの値を使う / シートの値を使う)。
 
 ## 構成(data_sheet/)
 - Qt にも本体にも依存しない: address / values / workbook(データと履歴)/ ranges / fileio / storage
