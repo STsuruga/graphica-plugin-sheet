@@ -173,3 +173,16 @@ def test_blank_book_stores_nothing():
 def test_unreadable_data_is_refused(data):
     with pytest.raises(storage.StorageError):
         storage.from_data(data)
+
+
+def test_restored_columns_are_as_long_as_the_sheet():
+    """列を消したあとに行が増えていても、元に戻した列の長さがそろう。"""
+    book = Workbook()
+    sheet = book.active
+    book.run(SetCells(sheet.id, 0, 0, [[1, 2]]))
+    book.run(DeleteColumns(sheet.id, 0, 1))
+    grown = sheet.row_count + 5
+    book.run(SetCells(sheet.id, grown - 1, 0, [[9]]))
+    book.undo()
+    book.undo()
+    assert {len(column.cells) for column in sheet.columns} == {grown}

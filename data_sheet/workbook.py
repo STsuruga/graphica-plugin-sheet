@@ -413,6 +413,8 @@ class DeleteColumns:
 
     def undo(self, book):
         sheet = book.sheet(self.sheet_id)
+        for column in self._removed:  # 削除のあとに行が増えていれば、その分を足す
+            column.cells.extend([None] * (len(sheet.row_ids) - len(column.cells)))
         sheet.columns[self.at:self.at] = self._removed
         return [Change("columns", sheet.id, None, (self.at, None))]
 
