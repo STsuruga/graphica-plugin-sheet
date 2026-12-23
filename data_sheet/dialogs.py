@@ -1,14 +1,17 @@
-"""プロットの確認、つながりの一覧、書き出しの範囲、区切りと文字コード、データセットの選択。"""
+"""プロットの確認、連動の一覧、エクスポートの範囲、区切りと文字コード、データセットの選択、連続データ。"""
+import datetime as dt
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
-    QListWidget, QListWidgetItem, QRadioButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QRadioButton, QSpinBox, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from . import fileio, frames, links
+from . import fileio, frames, links, ranges
 from .address import column_letters, range_label
 from .buttons import IconButton
-from .values import display_text, full_text
+from .values import display_text, edit_text, full_text, is_number, parse_text
 
 STATE_TEXT = {
     links.OK: "連動中",
@@ -286,3 +289,110 @@ class DatasetsDialog(QDialog):
 
     def selected_ids(self):
         return [item.data(Qt.ItemDataRole.UserRole) for item in self.list.selectedItems()]
+
+
+class SeriesDialog(QDialog):
+    """開始値・増加値と、個数か終了値から連続データを作る。入る値と範囲を、決める前に見せる。"""
+    MAX_COUNT = 1_000_000
+
+    def __init__(self, sheet, row, col, first, second, count, horizontal, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("連続データを作成")
+        self.setMinimumWidth(400)
+        self.sheet, self.row, self.col = sheet, row, col
+        self._values = []
+        usable = is_number(first) or isinstance(first, dt.datetime)
+        step = 1
+        if is_number(first) and is_number(second) and second != first:
+            step = float(f"{second - first:.12g}") if isinstance(second - first, float) else second - first
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.start_edit = QLineEdit(edit_text(first) if usable else "0")
+        self.step_edit = QLineEdit(edit_text(step))
+        self.step_edit.setToolTip("日付から始めるときは日数")
+        form.addRow("開始値", self.start_edit)
+        form.addRow("増加値", self.step_edit)
+        self.count_radio, self.stop_radio = QRadioButton("個数"), QRadioButton("終了値")
+        self.count_spin = QSpinBox()
+        self.count_spin.setRange(1, self.MAX_COUNT)
+        self.count_spin.setValue(count)
+        self.stop_edit = QLineEdit()
+        self.stop_edit.setPlaceholderText("この値を越えない所まで")
+        form.addRow(self.count_radio, self.count_spin)
+        form.addRow(self.stop_radio, self.stop_edit)
+        directions = QWidget()
+        row_layout = QHBoxLayout(directions)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        self.down_radio, self.right_radio = QRadioButton("下へ"), QRadioButton("右へ")
+        for radio in (self.down_radio, self.right_radio):
+            row_layout.addWidget(radio)
+        row_layout.addStretch(1)
+        form.addRow("向き", directions)
+        layout.addLayout(form)
+        self._groups = []
+        for pair in ((self.count_radio, self.stop_radio), (self.down_radio, self.right_radio)):
+            group = QButtonGroup(self)
+            for radio in pair:
+                group.addButton(radio)
+            self._groups.append(group)
+        self.count_radio.setChecked(True)
+        (self.right_radio if horizontal else self.down_radio).setChecked(True)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        layout.addStretch(1)
+        self.buttons = _buttons(self, "作成")
+        layout.addWidget(self.buttons)
+        # 書き始めた方が選ばれるようにする
+        self.stop_edit.textEdited.connect(lambda _text: self.stop_radio.setChecked(True))
+        self.count_spin.valueChanged.connect(lambda _value: self.count_radio.setChecked(True))
+        for signal in (self.start_edit.textChanged, self.step_edit.textChanged, self.stop_edit.textChanged,
+                       self.count_spin.valueChanged, self.count_radio.toggled, self.down_radio.toggled):
+            signal.connect(self._refresh)
+        self.start_edit.selectAll()
+        self._refresh()
+
+    def values(self):
+        return self._values
+
+    def is_horizontal(self):
+        return self.right_radio.isChecked()
+
+    def _make(self):
+        """(値の並び, 作れない理由)。"""
+        first, step = parse_text(self.start_edit.text()), parse_text(self.step_edit.text())
+        if not is_number(first) and not isinstance(first, dt.datetime):
+            return [], "開始値に、数値か日付(2026/12/23 など)を入れてください。"
+        if not is_number(step):
+            return [], "増加値に数値を入れてください。"
+        count = self.count_spin.value()
+        if self.stop_radio.isChecked():
+            last = parse_text(self.stop_edit.text())
+            if not (is_number(last) and is_number(first)) and \
+                    not (isinstance(last, dt.datetime) and isinstance(first, dt.datetime)):
+                return [], "終了値に、開始値と同じ種類の値を入れてください。"
+            count = ranges.count_until(first, step, last)
+            if count == 0:
+                return [], "この増加値では、終了値に届きません。"
+            if count > self.MAX_COUNT:
+                return [], f"{count:,} 個になります。{self.MAX_COUNT:,} 個までにしてください。"
+        made = ranges.arithmetic(first, step, count)
+        return (made, None) if made else ([], "日付の範囲を越えます。")
+
+    def _refresh(self, *_args):
+        self._values, problem = self._make()
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(problem is None)
+        if problem is not None:
+            self.summary.setText(problem)
+            return
+        values, n = self._values, len(self._values)
+        shown = [display_text(v) for v in values] if n <= 5 else \
+            [display_text(v) for v in values[:3]] + ["…", display_text(values[-1])]
+        down = not self.is_horizontal()
+        where = range_label(self.row, self.col, self.row + (n - 1 if down else 0), self.col + (0 if down else n - 1))
+        cells = (self.sheet.cell(self.row + (i if down else 0), self.col + (0 if down else i)) for i in range(n))
+        used = sum(value is not None for value in cells)
+        text = f"{', '.join(shown)}({n:,} 個)\n{where} に入れます。"
+        if used:
+            text += f"値のある {used:,} 個のセルは上書きします。"
+        self.summary.setText(text)

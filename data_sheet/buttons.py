@@ -63,6 +63,11 @@ class IconButton(QPushButton):
         self.clicked.connect(lambda: slot())
         self._apply_colors()
 
+    def set_face(self, text, icon_name):
+        self.setText(text)
+        self._icon_name = icon_name
+        self.setIcon(load_icon(icon_name, self._colors[-1]))
+
     def _apply_colors(self):
         colors = _look(self._role)
         if colors == self._colors:

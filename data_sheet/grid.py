@@ -6,12 +6,13 @@ import datetime as dt
 
 from graphica.plugin import ui
 from PySide6.QtCore import (
-    QAbstractTableModel, QEvent, QItemSelection, QItemSelectionModel, QModelIndex, QRect, QSize, Qt, Signal,
+    QAbstractTableModel, QEvent, QItemSelection, QItemSelectionModel, QModelIndex, QPoint, QRect, QSize, Qt, QTimer,
+    Signal,
 )
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemDelegate, QAbstractItemView, QApplication, QHeaderView, QLineEdit, QStyle, QStyledItemDelegate,
-    QStyleOptionHeader, QTableView,
+    QStyleOptionHeader, QTableView, QToolTip,
 )
 
 from . import ranges
@@ -304,9 +305,22 @@ class GridView(QTableView):
     """
 
     clearRequested = Signal()
+    fillRequested = Signal(object, object, bool)   # 元の範囲, 埋める範囲((r0, c0, r1, c1)), Ctrl を押しているか
+    fillDownRequested = Signal()                   # つまみのダブルクリック
+
+    _HANDLE = 7       # 右下のつまみの大きさ(px)
+    _HANDLE_GRAB = 6  # つまみの中心から、つかめる距離(px)
 
     def __init__(self, model, parent=None):
         super().__init__(parent)
+        self.fill_preview = lambda source, target, ctrl: ""
+        self._fill = None        # つまみをドラッグしている間の、元の範囲
+        self._fill_target = None
+        self._fill_shown, self._fill_text = None, ""
+        self._fill_timer = QTimer(self)
+        self._fill_timer.setInterval(50)
+        self._fill_timer.timeout.connect(self._scroll_fill)
+        self.setMouseTracking(True)  # つまみの上でカーソルの形を変える
         self.setHorizontalHeader(ColumnHeader(self))
         self.setModel(model)
         self.setItemDelegate(CellDelegate(self))
@@ -413,16 +427,31 @@ class GridView(QTableView):
     def currentChanged(self, current, previous):
         super().currentChanged(current, previous)
         self._extent = None
-        for index in (current, previous):
-            self.viewport().update(self.visualRect(index).adjusted(-2, -2, 2, 2))
+        self.viewport().update()
 
     def paintEvent(self, event):
         super().paintEvent(event)
+        accent = QColor(ui.theme_color("accent"))
+        painter = QPainter(self.viewport())  # 同時に2つ作ると落ちるので、1つを使い回す
         rect = self.visualRect(self.currentIndex())
         if rect.isValid():
-            painter = QPainter(self.viewport())
-            painter.setPen(QPen(QColor(ui.theme_color("accent")), 2))
+            painter.setPen(QPen(accent, 2))
             painter.drawRect(rect.adjusted(0, 0, -1, -1))
+        handle = self.handle_point()
+        if handle is not None:
+            half = self._HANDLE // 2
+            square = QRect(handle.x() - half, handle.y() - half, self._HANDLE, self._HANDLE)
+            painter.fillRect(square.adjusted(-1, -1, 1, 1), QColor(ui.theme_color("surface")))
+            painter.fillRect(square, accent)
+        if self._fill_target is not None:
+            painter.setPen(QPen(accent, 2, Qt.PenStyle.DashLine))
+            painter.drawRect(self._rect_on_screen(self._fill_target).adjusted(0, 0, -1, -1))
+        painter.end()
+
+    def _rect_on_screen(self, rect):
+        r0, c0, r1, c1 = rect
+        model = self.model()
+        return self.visualRect(model.index(r0, c0)).united(self.visualRect(model.index(r1, c1)))
 
     # キー
 
@@ -450,6 +479,10 @@ class GridView(QTableView):
         shift = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
         if modifiers & Qt.KeyboardModifier.AltModifier:
             super().keyPressEvent(event)
+            return
+        if self._fill is not None:
+            if key == Qt.Key.Key_Escape:
+                self._end_fill()
             return
         target = self._navigation_target(key, ctrl, shift)
         if target is not None:
@@ -518,9 +551,94 @@ class GridView(QTableView):
                 trigger = triggers.AllEditTriggers  # start_editing などから。必ず編集を始める
         return super().edit(index, trigger, event)
 
+    def selectionChanged(self, selected, deselected):
+        super().selectionChanged(selected, deselected)
+        self.viewport().update()  # つまみは選択の外へはみ出しているので、変わった所だけの描き直しでは残る
+
+    # つまみ(フィルハンドル)
+
+    def handle_point(self):
+        """つまみの中心。列全体・行全体や、離れた範囲の選択では出さない。"""
+        rects = self.rects()
+        if len(rects) != 1 or self.is_whole_columns() or self.is_whole_rows():
+            return None
+        _r0, _c0, r1, c1 = rects[0]
+        corner = self.visualRect(self.model().index(r1, c1))
+        point = QPoint(corner.right(), corner.bottom())
+        return point if corner.isValid() and self.viewport().rect().contains(point) else None
+
+    def _on_fill_handle(self, position):
+        point = self.handle_point()
+        return point is not None and (position - point).manhattanLength() <= self._HANDLE_GRAB + 2 \
+            and self.state() != QAbstractItemView.State.EditingState
+
+    def _drag_fill(self, position, ctrl):
+        """元の範囲から、マウスのある向き(縦か横の、はみ出しの大きい方)へ延ばす。"""
+        r0, c0, r1, c1 = self._fill
+        area = self.viewport().rect()
+        x = min(max(position.x(), 0), area.right())
+        y = min(max(position.y(), 0), area.bottom())
+        row, col = self.rowAt(y), self.columnAt(x)
+        row = self.model().rowCount() - 1 if row < 0 else row
+        col = self.model().columnCount() - 1 if col < 0 else col
+        source = self._rect_on_screen(self._fill)
+        down, up = y - source.bottom() if row > r1 else 0, source.top() - y if row < r0 else 0
+        right, left = x - source.right() if col > c1 else 0, source.left() - x if col < c0 else 0
+        farthest = max(down, up, right, left)
+        target = None
+        if farthest > 0:
+            target = ((r1 + 1, c0, row, c1) if farthest == down else (row, c0, r0 - 1, c1) if farthest == up
+                      else (r0, c1 + 1, r1, col) if farthest == right else (r0, col, r1, c0 - 1))
+        if (target, ctrl) != self._fill_shown:  # 値を作るのは、行き先が変わったときだけ
+            self._fill_shown = (target, ctrl)
+            self._fill_target = target
+            self._fill_text = self.fill_preview(self._fill, target, ctrl) if target else ""
+            self.viewport().update()
+        text = self._fill_text
+        if text:
+            QToolTip.showText(self.viewport().mapToGlobal(QPoint(x, y)) + QPoint(14, 10), text, self)
+        else:
+            QToolTip.hideText()
+
+    def _scroll_fill(self):
+        """表の外へドラッグしている間、その向きへ動かし続ける。"""
+        position = self.viewport().mapFromGlobal(self.cursor().pos())
+        area, model = self.viewport().rect(), self.model()
+        if area.contains(position):
+            return
+        for bar, before, after in ((self.verticalScrollBar(), position.y() < 0, position.y() > area.bottom()),
+                                   (self.horizontalScrollBar(), position.x() < 0, position.x() > area.right())):
+            if after and bar.value() == bar.maximum():
+                if bar is self.verticalScrollBar():
+                    model.grow_to(model.rowCount() + SPARE_ROWS, 0)
+                else:
+                    model.grow_to(0, model.columnCount() + SPARE_COLUMNS)
+            if before or after:
+                bar.setValue(bar.value() + bar.singleStep() * (1 if after else -1))
+        self._drag_fill(position, bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier))
+
+    def _end_fill(self):
+        source, target = self._fill, self._fill_target
+        self._fill = self._fill_target = self._fill_shown = None
+        self._fill_timer.stop()
+        QToolTip.hideText()
+        self.viewport().update()
+        return source, target
+
     # マウス
 
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._on_fill_handle(event.position().toPoint()):
+            self._end_fill()
+            self.fillDownRequested.emit()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._on_fill_handle(event.position().toPoint()):
+            self._fill = self.rects()[0]
+            self._fill_timer.start()
+            return
         index = self.indexAt(event.position().toPoint())
         if (event.button() == Qt.MouseButton.LeftButton and event.modifiers() == Qt.KeyboardModifier.ShiftModifier
                 and index.isValid()):
@@ -532,6 +650,15 @@ class GridView(QTableView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        position = event.position().toPoint()
+        if self._fill is not None:
+            self._drag_fill(position, bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier))
+            return
+        if not event.buttons():
+            if self._on_fill_handle(position):
+                self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+            else:
+                self.viewport().unsetCursor()
         if self._shift_dragging:
             index = self.indexAt(event.position().toPoint())
             if index.isValid():
@@ -540,6 +667,11 @@ class GridView(QTableView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self._fill is not None:
+            source, target = self._end_fill()
+            if target is not None:
+                self.fillRequested.emit(source, target, bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier))
+            return
         if self._shift_dragging:
             self._shift_dragging = False
             return

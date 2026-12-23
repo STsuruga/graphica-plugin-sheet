@@ -10,6 +10,7 @@ QtCore = pytest.importorskip("PySide6.QtCore")
 
 from graphica.plugin.testing import FakePluginContext
 from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit
 
@@ -254,19 +255,129 @@ def test_copy_whole_column_stops_at_the_data(make):
     assert QApplication.clipboard().text().replace("\r\n", "\n") == "A列\n0\n1\n2\n"
 
 
-def test_fill_series_and_clear(make):
+def test_fill_down_and_clear(make):
     w = make([[1, 5], [3, 6], [None, None], [None, None]])
-    w.grid.select_range(0, 0, 3, 0)
-    w.fill_series()
-    assert column(w, 0) == [1, 3, 5, 7]
     w.grid.select_range(1, 1, 3, 1)
     w.fill(down=True)
     assert column(w, 1) == [5, 6, 6, 6]
     press(w, K.Key_Delete)
-    assert column(w, 1) == [5, None, None, None]
+    assert column(w, 1, 4) == [5, None, None, None]
     w.grid.set_active(1, 1)
     w.fill(down=True)
     assert w.sheet.cell(1, 1) == 5
+
+
+def drag_handle(w, row, col, modifiers=M.NoModifier):
+    viewport, start = w.grid.viewport(), w.grid.handle_point()
+    target = w.grid.visualRect(w.model.index(row, col)).center()
+    QTest.mousePress(viewport, Qt.MouseButton.LeftButton, modifiers, start)
+    for point in ((start + target) / 2, target):
+        QApplication.sendEvent(viewport, QMouseEvent(
+            QtCore.QEvent.Type.MouseMove, QtCore.QPointF(point), QtCore.QPointF(viewport.mapToGlobal(point)),
+            Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, modifiers))
+    shown = w.grid._fill_text
+    QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, modifiers, target)
+    return shown
+
+
+def test_dragging_the_handle_copies_one_number_and_continues_two(make):
+    w = make([[1, 5], [3, None]])
+    w.grid.set_active(0, 1)
+    assert drag_handle(w, 3, 1) == "5"
+    assert column(w, 1) == [5, 5, 5, 5] and w.grid.rects() == [(0, 1, 3, 1)] and w.grid.active() == (0, 1)
+    w.grid.select_range(0, 0, 1, 0)
+    assert drag_handle(w, 4, 0) == "9"
+    assert column(w, 0) == [1, 3, 5, 7, 9]
+    w.undo()
+    assert column(w, 0, 3) == [1, 3, None]
+
+
+def test_dragging_other_ways(make):
+    w = make([[None] * 5, [None, None, 7, None, None], [None] * 5])
+    w.grid.set_active(1, 2)
+    drag_handle(w, 1, 4, M.ControlModifier)                 # 右へ、Ctrl で連続データ
+    assert [w.sheet.cell(1, c) for c in range(5)] == [None, None, 7, 8, 9]
+    w.grid.set_active(1, 2)
+    drag_handle(w, 1, 0, M.ControlModifier)                 # 左へ
+    assert [w.sheet.cell(1, c) for c in range(5)] == [5, 6, 7, 8, 9]
+    w.grid.set_active(1, 2)
+    drag_handle(w, 0, 2)                                    # 上へ
+    assert w.sheet.cell(0, 2) == 7
+    QTest.mouseClick(w.address_label, Qt.MouseButton.LeftButton)
+
+
+def test_switching_the_fill_afterwards(make):
+    w = make([[1]])
+    w.grid.set_active(0, 0)
+    drag_handle(w, 2, 0)
+    assert not w.fill_button.isHidden() and w.fill_button.text() == "連続データに変える"
+    w.fill_button.click()
+    assert column(w, 0) == [1, 2, 3] and w.fill_button.text() == "コピーに変える"
+    w.undo()
+    assert column(w, 0) == [1] and w.fill_button.isHidden()  # ドラッグは1回で元に戻る
+    drag_handle(w, 2, 0)
+    w.grid.set_active(5, 5)
+    assert w.fill_button.isHidden()
+
+
+def test_double_click_on_the_handle_follows_the_neighbor(make):
+    w = make([[0, 1], [1, 2], [2, None], [3, None]])
+    w.grid.select_range(0, 1, 1, 1)
+    QTest.mouseDClick(w.grid.viewport(), Qt.MouseButton.LeftButton, M.NoModifier, w.grid.handle_point())
+    assert column(w, 1) == [1, 2, 3, 4]
+
+
+def test_escape_cancels_the_drag(make):
+    w = make([[1]])
+    w.grid.set_active(0, 0)
+    QTest.mousePress(w.grid.viewport(), Qt.MouseButton.LeftButton, M.NoModifier, w.grid.handle_point())
+    w.grid._drag_fill(w.grid.visualRect(w.model.index(3, 0)).center(), False)
+    QTest.keyClick(w.grid, K.Key_Escape)
+    QTest.mouseRelease(w.grid.viewport(), Qt.MouseButton.LeftButton)
+    assert column(w, 0) == [1]
+
+
+def test_make_series_by_count_and_by_stop_value(make, monkeypatch):
+    w = make([[None, 1], [None, 2], [None, 3]])
+    seen = []
+
+    def by_count(dialog):
+        assert dialog.count_spin.value() == 3               # 隣のデータの長さに合わせてある
+        dialog.start_edit.setText("0.1")
+        dialog.step_edit.setText("0.1")
+        seen.append(dialog.summary.text())
+
+    accept(monkeypatch, dialogs.SeriesDialog, by_count)
+    w.grid.set_active(0, 0)
+    w.make_series()
+    assert column(w, 0) == [0.1, 0.2, 0.3] and "A1:A3" in seen[0]
+
+    def by_stop(dialog):
+        assert dialog.start_edit.text() == "1" and dialog.right_radio.isChecked() is False
+        dialog.step_edit.setText("-0.5")
+        dialog.stop_edit.setText("0")
+        dialog.stop_radio.setChecked(True)
+        dialog.right_radio.setChecked(True)
+        assert "上書き" in dialog.summary.text()
+
+    accept(monkeypatch, dialogs.SeriesDialog, by_stop)
+    w.grid.set_active(0, 1)
+    w.make_series()
+    assert [w.sheet.cell(0, c) for c in range(5)] == [0.1, 1, 0.5, 0, None]
+
+
+@pytest.mark.parametrize("start,step,stop,ok", [
+    ("0", "1", "5", True), ("0", "1", "-5", False), ("abc", "1", "5", False), ("0", "x", "5", False),
+    ("0", "1", "", False), ("0", "1e-9", "5", False), ("2026/12/01", "7", "2026/12/31", True), ("2026/12/01", "1", "5", False),
+])
+def test_series_dialog_checks_input(make, start, step, stop, ok):
+    w = make()
+    dialog = dialogs.SeriesDialog(w.sheet, 0, 0, None, None, 10, False, w)
+    dialog.start_edit.setText(start)
+    dialog.step_edit.setText(step)
+    dialog.stop_radio.setChecked(True)
+    dialog.stop_edit.setText(stop)
+    assert dialog.buttons.button(dialogs.QDialogButtonBox.StandardButton.Ok).isEnabled() is ok
 
 
 def test_statistics_label(make):
@@ -454,7 +565,7 @@ def test_buttons_have_icons_that_follow_the_theme(make, monkeypatch):
     from data_sheet.buttons import IconButton
     w = make()
     buttons = w.findChildren(IconButton)
-    assert len(buttons) == 8 and all(not b.icon().isNull() for b in buttons)
+    assert len(buttons) == 9 and all(not b.icon().isNull() for b in buttons)
 
     def pixels(button):
         return button.icon().pixmap(button.iconSize()).toImage()
@@ -463,3 +574,19 @@ def test_buttons_have_icons_that_follow_the_theme(make, monkeypatch):
     monkeypatch.setattr(window_module.ui, "theme_color", lambda _name: "#ff0000")
     QApplication.sendEvent(buttons[0], QEvent(QEvent.Type.StyleChange))
     assert pixels(buttons[0]) != before
+
+
+def test_calling_the_sheet_restores_a_minimized_window(make):
+    from PySide6.QtWidgets import QWidget
+    parent = QWidget()
+    ctx = FakePluginContext()
+    type(ctx).parent_widget, original = property(lambda _self: parent), type(ctx).parent_widget
+    try:
+        w = window_module.open_window(ctx)
+        w.showMinimized()
+        assert window_module.open_window(ctx) is w and not w.isMinimized() and w.isVisible()
+        w.close()
+        assert window_module.open_window(ctx) is w and w.isVisible()
+    finally:
+        type(ctx).parent_widget = original
+        parent.deleteLater()

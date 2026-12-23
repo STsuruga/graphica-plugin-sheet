@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 from . import fileio, frames, links, ranges, storage
 from .address import cell_label, column_letters, range_label
 from .buttons import IconButton, mix
-from .dialogs import DatasetsDialog, ExportDialog, LinksDialog, PlotDialog, TextOptionsDialog
+from .dialogs import DatasetsDialog, ExportDialog, LinksDialog, PlotDialog, SeriesDialog, TextOptionsDialog
 from .grid import DEFAULT_COLUMN_WIDTH, GridView, SheetModel
 from .taskbar import show_in_taskbar
 from .values import display_text, from_foreign, parse_text
@@ -94,6 +94,15 @@ class SheetWindow(QWidget):
         self.model.edit_cell = self._edit_cell
         self.grid = GridView(self.model, self)
         self.grid.clearRequested.connect(self.clear_cells)
+        self.grid.fillRequested.connect(self.fill_drag)
+        self.grid.fillDownRequested.connect(self.fill_to_neighbor)
+        self.grid.fill_preview = self._fill_preview
+        self._last_fill = None  # 直前のドラッグ (元の範囲, 埋めた範囲, 連続データにしたか, シート, revision)
+        self.fill_button = IconButton("", "copy", self.switch_fill, parent=self.grid.viewport())
+        self.fill_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # 押した後も、表のキー操作を続けられるようにする
+        self.fill_button.hide()
+        for bar in (self.grid.verticalScrollBar(), self.grid.horizontalScrollBar()):
+            bar.valueChanged.connect(self.fill_button.hide)
         self.grid.selectionModel().selectionChanged.connect(self._selection_changed)
         self.grid.selectionModel().currentChanged.connect(self._selection_changed)
         header = self.grid.horizontalHeader()
@@ -186,7 +195,7 @@ class SheetWindow(QWidget):
                 None,
                 ("fill_down", "下方向へコピー", lambda: self.fill(down=True), "Ctrl+D"),
                 ("fill_right", "右方向へコピー", lambda: self.fill(down=False), "Ctrl+R"),
-                ("series", "連番を入力", self.fill_series, None),
+                ("series", "連続データを作成...", self.make_series, None),
                 None,
                 ("select_all", "すべて選択", self.select_all, std.SelectAll),
             )),
@@ -465,6 +474,7 @@ class SheetWindow(QWidget):
     # 選択
 
     def _selection_changed(self, *_args):
+        self.fill_button.hide()
         self._statistics_timer.start()
 
     def _update_history_actions(self):
@@ -611,26 +621,111 @@ class SheetWindow(QWidget):
             commands = [SetCells(self.sheet.id, r0, c, values) for c in (cols[1:] or cols)]
         self.run(Group(commands, "下方向へコピー" if down else "右方向へコピー"))
 
-    def fill_series(self):
-        """選んだ範囲を、上の1つか2つの値から続く連番で埋める。"""
+    def _extended(self, source, target, as_series):
+        """ドラッグの元の範囲から作った、埋める範囲の値。as_series が None なら、列(行)ごとに自動で決める。"""
+        r0, c0, r1, c1 = source
+        t0, d0, t1, d1 = target
+        sheet, vertical = self.sheet, (c0, c1) == (d0, d1)
+        backward = t0 < r0 or d0 < c0
+        lines = [[sheet.cell(r, c) for r in range(r0, r1 + 1)] for c in range(c0, c1 + 1)] if vertical else \
+            [[sheet.cell(r, c) for c in range(c0, c1 + 1)] for r in range(r0, r1 + 1)]
+        count = t1 - t0 + 1 if vertical else d1 - d0 + 1
+        made = []
+        for values in lines:
+            values = values[::-1] if backward else values
+            new = ranges.extend(values, count, ranges.continues(values) if as_series is None else as_series, backward)
+            made.append(new[::-1] if backward else new)
+        return [list(row) for row in zip(*made)] if vertical else made
+
+    def _drag_mode(self, source, ctrl):
+        """ドラッグの既定(None = 自動)。Ctrl を押していれば、自動で選ばれる方の逆。"""
+        return not self._fill_is_series(source) if ctrl else None
+
+    def _fill_is_series(self, source):
+        r0, c0, r1, c1 = source
+        return any(ranges.continues([self.sheet.cell(r, c) for r in range(r0, r1 + 1)]) for c in range(c0, c1 + 1))
+
+    def _fill_preview(self, source, target, ctrl):
+        """ドラッグ中に出す、端のセルに入る値。"""
+        r0, c0, _r1, _c1 = source
+        block = self._extended(source, target, self._drag_mode(source, ctrl))
+        return display_text(block[0][0] if target[0] < r0 or target[1] < c0 else block[-1][-1])
+
+    def fill_drag(self, source, target, ctrl=False):
+        self._run_fill(source, target, self._drag_mode(source, ctrl))
+
+    def _run_fill(self, source, target, as_series):
+        if self.locked:
+            return
+        block = self._extended(source, target, as_series)
+        series = self._fill_is_series(source) if as_series is None else as_series
+        self.run(SetCells(self.sheet.id, target[0], target[1], block, "連続データ" if series else "コピー"))
+        union = (min(source[0], target[0]), min(source[1], target[1]), max(source[2], target[2]),
+                 max(source[3], target[3]))
+        self.grid.select_range(*union, active=source[:2])
+        self._offer_other_fill(source, target, series)
+
+    def _offer_other_fill(self, source, target, series):
+        """逆の埋め方(コピー ⇔ 連続データ)で違う値になるなら、選択の右下に切り替えのボタンを出す。"""
+        if self._extended(source, target, True) == self._extended(source, target, False):
+            return
+        point = self.grid.handle_point()
+        if point is None:
+            return
+        self._last_fill = (source, target, series, self.sheet, self.book.revision)
+        self.fill_button.set_face(*(("コピーに変える", "copy") if series else ("連続データに変える", "list-numbers")))
+        self.fill_button.adjustSize()
+        area = self.grid.viewport().rect()
+        self.fill_button.move(min(point.x() + 8, area.right() - self.fill_button.width()),
+                              min(point.y() + 8, area.bottom() - self.fill_button.height()))
+        self.fill_button.show()
+        self.fill_button.raise_()
+
+    def switch_fill(self):
+        source, target, series, sheet, revision = self._last_fill
+        self.fill_button.hide()
+        if self.book.revision == revision and self.sheet is sheet:  # 間に別の操作が入っていたら、それを取り消さない
+            self.book.undo()
+            self._run_fill(source, target, not series)
+
+    def fill_to_neighbor(self):
+        """つまみのダブルクリック: 隣の列のデータが続く行まで、下へ埋める(Excel と同じ)。"""
+        r0, c0, r1, c1 = self.grid.rects()[0]
+        sheet = self.sheet
+        for col in (c0 - 1, c1 + 1):
+            if col < 0 or sheet.cell(r1 + 1, col) is None:
+                continue
+            last = r1 + 1
+            while sheet.cell(last + 1, col) is not None:
+                last += 1
+            self.fill_drag((r0, c0, r1, c1), (r1 + 1, c0, last, c1))
+            return
+        self._notify("隣の列に続くデータが無いので、つまみを下へドラッグしてください。")
+
+    def make_series(self):
+        """開始値と増加値を決めて、連続データを作る。"""
         selection = self._block_selection()
         if selection is None:
             return
         r0, r1, cols = selection
-        if self.grid.is_whole_columns():
-            r1 = max(self.sheet.used_rows() - 1, r0)
-        count, commands = r1 - r0 + 1, []
-        if count > 1:
-            for col in cols:
-                first = self.sheet.cell(r0, col)
-                values = ranges.series(1 if first is None else first, self.sheet.cell(r0 + 1, col) if count > 2 else None,
-                                       count)
-                if values is not None:
-                    commands.append(SetCells(self.sheet.id, r0, col, [[value] for value in values]))
-        if commands:
-            self.run(Group(commands, "連番"))
-        else:
-            self._notify("連番を入れる範囲を2行以上選び、先頭に数値か日付を書いてください。")
+        whole = self.grid.is_whole_columns()
+        row, col = (0, cols[0]) if whole else (r0, cols[0])
+        horizontal = not whole and r0 == r1 and len(cols) > 1
+        count = len(cols) if horizontal else r1 - r0 + 1
+        if whole or count == 1:
+            # 範囲を選んでいなければ、ほかの列のデータの最後の行まで
+            others = [c for c in range(self.sheet.column_count) if c != col]
+            count = max(self.sheet.used_rows(others) - row, 1) if others else 1
+            count = count if count > 1 else 10
+        first = self.sheet.cell(row, col)
+        second = self.sheet.cell(row, col + 1) if horizontal else self.sheet.cell(row + 1, col)
+        dialog = SeriesDialog(self.sheet, row, col, first, second, count, horizontal, self)
+        if dialog.exec() != SeriesDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        block = [values] if dialog.is_horizontal() else [[v] for v in values]
+        self.run(SetCells(self.sheet.id, row, col, block, "連続データ"))
+        self.grid.select_range(row, col, row + len(block) - 1, col + len(block[0]) - 1)
 
     # 行と列
 
