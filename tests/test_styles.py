@@ -6,7 +6,7 @@ import pytest
 pytest.importorskip("numpy")
 
 from data_sheet import exchange, fileio, storage
-from data_sheet.styles import PLAIN, Style, formatted, from_excel, with_decimals
+from data_sheet.styles import PLAIN, Style, formatted, from_excel, normalized, with_decimals
 from data_sheet.workbook import (
     AddSheet, ChangeStyles, DeleteRows, InsertRows, MoveColumns, PutStyles, SetCells, Workbook,
 )
@@ -91,3 +91,70 @@ def test_styles_go_through_xlsx(tmp_path):
     other.run(AddSheet(opened))
     assert opened.style_block(range(2), range(2)) == styles
     assert opened.style(2, 0).format == "0.00" and opened.cell(2, 0) == 3
+
+
+MOMENT = dt.datetime(2026, 1, 31, 12, 34, 54, 120000)
+
+
+@pytest.mark.parametrize("value,code,text", [
+    (1.25, "0.0 nm", "1.3 nm"), (1.5, "n=0", "n=2"), (1.5, '0.0"m"', "1.5m"), (1234567.0, '0.0,,"M"', "1.2M"),
+    (1234567.0, "#,##0,", "1,235"), (0.256, '0.0" %"', "0.3 %"), (0.256, "0.0 %", "25.6 %"), (5.0, '0" (2.0)"', "5 (2.0)"),
+    (MOMENT, "h:mm AM/PM", "12:34 PM"), (MOMENT, "yyyy/mm/dd hh:mm:ss.000", "2026/01/31 12:34:54.120"),
+    (MOMENT, "mm:ss.0", "34:54.1"), (MOMENT, "yyyy/m/d(aaa)", "2026/1/31(土)"), (MOMENT, "aaaa", "土曜日"),
+    (MOMENT, "dddd, mmmm dd, yyyy", "Saturday, January 31, 2026"), (MOMENT, 'm"月"d"日"', "1月31日"),
+])
+def test_formatted_with_units_and_time(value, code, text):
+    assert formatted(value, normalized(code)) == text and normalized(normalized(code)) == normalized(code)
+
+
+@pytest.mark.parametrize("code,expected", [
+    ("0.00", "0.00"), ("#,##0", "#,##0"), ("0.00E+00", "0.00E+00"), ("0.00e+00", "0.00E+00"), ("0.0 nm", '0.0 "nm"'),
+    ("0.0 V/m", '0.0 "V/m"'), (r"0.0\ \m", '0.0" m"'), ("0円", '0"円"'), ("yyyy/mm/dd hh:mm:ss", "yyyy/mm/dd hh:mm:ss"),
+    ("[赤]0", None), ('0"', None), ("0\\", None), ("0_", None), ("0.0*", None), ("", None), ("0;0", None),
+])
+def test_only_formats_that_excel_can_read_are_kept(code, expected):
+    assert normalized(code) == expected
+
+
+def test_local_formats_of_excel():
+    assert [from_excel(c) for c in ("m/d/yy h:mm", "[$-F800]dddd, mmmm dd, yyyy", "[$-411]ggge\"年\"m\"月\"", "[$¥-411]#,##0",
+                                    r"0.0\ \m", "[h]:mm:ss", r"#,##0_);[Red]\(#,##0\)", '_ "¥"* #,##0_ ;_ "¥"* -#,##0_ ')] == \
+        ["yyyy/m/d h:mm", 'yyyy"年"m"月"d"日"', 'yyyy"年"m"月"', '"¥"#,##0', '0.0" m"', "", "#,##0", '"¥"#,##0']
+
+
+def test_the_quick_way_gives_the_same_text():
+    import random
+    from data_sheet.functions import FUNCTIONS
+    rng = random.Random(1)
+    values = [0, -0.001, 1.005, 2.675, -0.5, 0.285, 1e15, 123456789, 0.1 + 0.2, 1.0049999999999999]
+    values += [round(rng.uniform(-1, 1) * 10 ** rng.randint(-6, 9), rng.randint(0, 8)) for _ in range(3000)]
+    for code in ("0", "0.0", "0.00", "#,##0", "#,##0.00", "0%", "0.0%", "0.00E+00"):
+        assert [formatted(v, code) for v in values] == [FUNCTIONS["TEXT"].call(v, code) for v in values], code
+
+
+def test_dates_and_theme_colors_of_japanese_excel(tmp_path):
+    """openpyxl が知らない番号の日付と、テーマの色。"""
+    import zipfile
+    from openpyxl import Workbook as Book
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.styles.colors import Color
+    book = Book()
+    ws = book.active
+    ws["A1"], ws["A2"], ws["A3"], ws["A4"] = 46053, 46053.5, "白", "暗"
+    ws["A1"].number_format, ws["A2"].number_format = "0.0001", "0.0002"
+    ws["A3"].font, ws["A3"].fill = Font(color="FFFFFFFF"), PatternFill("solid", fgColor=Color(theme=4))
+    ws["A4"].font, ws["A4"].fill = Font(color=Color(theme=0)), PatternFill("solid", fgColor=Color(theme=1, tint=0.5))
+    source, path = str(tmp_path / "a.xlsx"), str(tmp_path / "b.xlsx")
+    book.save(source)
+    with zipfile.ZipFile(source) as old, zipfile.ZipFile(path, "w") as new:
+        for name in old.namelist():
+            data = old.read(name)
+            if name == "xl/styles.xml":
+                data = data.replace(b'numFmtId="164" fontId', b'numFmtId="31" fontId').replace(
+                    b'numFmtId="165" fontId', b'numFmtId="56" fontId')
+            new.writestr(name, data)
+    table = fileio.read_file(path)[0]
+    assert [row[0] for row in table.rows[:2]] == [dt.datetime(2026, 1, 31), dt.datetime(2026, 1, 31, 12)]
+    assert [formatted(table.rows[r][0], table.styles[r, 0].format) for r in range(2)] == ["2026年1月31日", "1月31日"]
+    assert table.styles[2, 0] == Style("", False, "#ffffff", "#4f81bd")
+    assert table.styles[3, 0].color == "#ffffff" and table.styles[3, 0].fill in ("#7f7f7f", "#808080")

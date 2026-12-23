@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QColorDialog, QGridLayout, QInputDialog, QMenu, QPushButton, QWidget, QWidgetAction
 
-from .styles import FORMATS, formatted, is_date_format, is_usable
+from .styles import FORMATS, formatted, is_date_format, normalized
 
 _TEXT_COLORS = (("赤", "#d92d20"), ("オレンジ", "#e8590c"), ("黄土", "#b7791f"), ("緑", "#2b8a3e"), ("水色", "#0b7285"),
                 ("青", "#1c6dd0"), ("紫", "#7048e8"), ("灰", "#868e96"))
@@ -35,17 +35,18 @@ def format_menu(parent, code, value, choose):
 
 
 def _ask_format(parent, code, choose):
-    label = "表示形式(Excel と同じ書き方。例: 0.000、#,##0.0、0.00E+00、yyyy/mm/dd)"
+    label = "表示形式(Excel と同じ書き方。例: 0.000、#,##0.0、0.0 nm、yyyy/mm/dd)"
     text = code or "0.00"
     while True:
         text, accepted = QInputDialog.getText(parent, "表示形式", label, text=text)
         text = text.strip()
         if not accepted:
             return
-        if not text or is_usable(text):
-            choose(text)
+        made = normalized(text) if text else ""
+        if made is not None:
+            choose(made)
             return
-        label = "この書き方は使えません。例: 0.000、#,##0.0、0.00E+00、yyyy/mm/dd"
+        label = "この書き方は使えません。例: 0.000、#,##0.0、0.0 nm、yyyy/mm/dd"
 
 
 def color_menu(parent, filling, color, choose):
