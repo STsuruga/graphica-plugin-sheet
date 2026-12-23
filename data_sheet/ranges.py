@@ -68,7 +68,7 @@ def block_to_text(block):
     return buffer.getvalue()
 
 
-def text_to_block(text):
+def text_to_block(text, parse=parse_text):
     """クリップボードの文字を値の範囲にする。中身が無ければ None。"""
     if not text:
         return None
@@ -78,7 +78,7 @@ def text_to_block(text):
     # csv は空の行を [] にする
     rows = [row or [""] for row in csv.reader(io.StringIO(text), delimiter="\t")] or [[""]]
     width = max(len(row) for row in rows)
-    return [[parse_text(cell) for cell in row] + [None] * (width - len(row)) for row in rows]
+    return [[parse(cell) for cell in row] + [None] * (width - len(row)) for row in rows]
 
 
 def tile(block, rows, cols):
