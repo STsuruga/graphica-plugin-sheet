@@ -260,15 +260,21 @@ class LinkManager:
     # つながりを作る・切る
 
     def plot(self, links, colors, linked=True, description="シートの範囲からプロット"):
-        """つながりごとに1つ、データセットを本体に足す。描ける値が無いものは飛ばす。足したデータセットを返す。"""
+        """つながりごとに1つ、データセットを本体に足す。描ける値が無いものは飛ばす。足したデータセットを返す。
+
+        つながりの1列目が X、2列目から後で値のある最初の列が Y。3列以上(まとめたもの)はシートの名前を付け、
+        dataset_name は空のままにする(Y の見出しに合わせて名前を変えない)。
+        """
         prepared = []
         for number, link in enumerate(links):
             sheet = self.book.sheet(link.sheet_id)
             frame = build_frame(sheet, link)
-            x_name, y_name = frame.names
-            if frame.df[y_name].isna().all() or frame.df[x_name].isna().all():
+            x_name, merged = frame.names[0], len(link.columns) > 2
+            y_name = next((name for name in frame.names[1:] if not frame.df[name].isna().all()), None)
+            if y_name is None or frame.df[x_name].isna().all():
                 continue
-            ds = Dataset(name=title_of(sheet, link.columns[1], link.header_row), df=frame.df.copy(),
+            ds = Dataset(name=sheet.name if merged else title_of(sheet, link.columns[1], link.header_row),
+                         df=frame.df.copy(),
                          x_col_name=x_name, y_col_name=y_name)
             if colors:
                 ds.color = colors[number % len(colors)]
@@ -280,7 +286,8 @@ class LinkManager:
             with self.ctx.undo_group(description):
                 for link, ds, frame in prepared:
                     if linked:
-                        link.dataset_id, link.dataset_name = ds.dataset_id, ds.name
+                        link.dataset_id = ds.dataset_id
+                        link.dataset_name = "" if len(link.columns) > 2 else ds.name
                         self._register(link, frame)
                     self.ctx.add_dataset(ds)
         finally:
@@ -335,8 +342,15 @@ class LinkManager:
         if ds is None or sheet is None:
             return
         self._snapshots.pop(link.dataset_id, None)
-        # 本体で列名が変えられていたら、描いている列をシートの列に戻す
+        # 本体で列名が変えられていたら、列名と描いている列を戻す
         names = [c.name for c in link.columns]
+        sources = self._source_columns(link, ds.df)
+        if sources is not None and sources != names:
+            back = dict(zip(sources, names))
+            ds.df = ds.df.rename(columns=back)
+            for field in _COLUMN_FIELDS:
+                if getattr(ds, field) in back:
+                    setattr(ds, field, back[getattr(ds, field)])
         for field, column in zip(_COLUMN_FIELDS, link.columns):
             if len(link.columns) == 2 and getattr(ds, field) not in names:
                 setattr(ds, field, column.name)

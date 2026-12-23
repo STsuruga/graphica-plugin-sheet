@@ -286,3 +286,61 @@ def test_reopened_project_detects_edits_made_without_the_sheet():
     assert links.LinkManager(ctx, storage.from_data(data)).conflicts() == []
     a.df.loc[1, "a"] = 500.0
     assert len(links.LinkManager(ctx, storage.from_data(data)).conflicts()) == 1
+
+
+def plot_merged(manager, sheet, cols=(0, 1, 2), roles=("x", "y", "y")):
+    return manager.plot([frames.make_merged_link(sheet, list(cols), list(roles), 0, None, None)], ["#111111"])
+
+
+def test_merged_dataset_holds_every_column():
+    ctx, book, sheet, manager = setup()
+    ds, = plot_merged(manager, sheet)
+    assert (ds.name, ds.x_col_name, ds.y_col_name) == ("data", "t", "a")
+    assert list(ds.df.columns) == ["t", "a", "b"] and ctx.undo_descriptions == ["シートの範囲からプロット"]
+    ctx.set_dataset_properties(ds, {"y_col_name": "b"})          # 本体で描く列を切り替えても、連動は続く
+    assert manager.state(book.links[0]) == links.OK
+    book.run(SetCells(sheet.id, 1, 1, [[99, 66]]))
+    assert list(ds.y_data) == [5, 66, 7] and list(ds.df["a"]) == [10, 99, 12]
+    book.run(SetNames(sheet.id, {2: "B"}))
+    assert (ds.name, ds.y_col_name) == ("data", "B")              # データセットの名前は見出しに合わせて変えない
+    reopened = storage.from_data(storage.to_data(book))
+    again = links.LinkManager(ctx, reopened)
+    assert again.state(reopened.links[0]) == links.OK
+
+
+@pytest.mark.parametrize("cols,roles,expected", [
+    ((0, 1, 2), ("y", "y", "y"), ["行番号", "t", "a", "b"]),
+    ((0, 1, 2), ("x", "y", "x"), ["t", "a", "b"]),
+    ((0, 1, 2), ("y", "x", "y"), ["a", "t", "b"]),
+    ((0, 1, 2), ("x", "-", "y"), ["t", "b"]),
+])
+def test_merged_columns(cols, roles, expected):
+    _ctx, _book, sheet, _manager = setup()
+    assert [c.name for c in frames.make_merged_link(sheet, cols, roles, 0, None, None).columns] == expected
+    assert frames.make_merged_link(sheet, cols, ("x", "-", "x"), 0, None, None) is None
+
+
+def test_merged_dataset_draws_the_first_column_with_values():
+    ctx, _book, sheet, manager = setup(rows=((0, "", 5), (1, None, 6)))
+    sheet.columns[1].cells[0] = None
+    ds, = plot_merged(manager, sheet)
+    assert ds.y_col_name == "b"
+
+
+@pytest.mark.parametrize("take", [True, False])
+def test_merged_conflict_with_a_renamed_column(take):
+    ctx, book, sheet, manager = setup()
+    ds, = plot_merged(manager, sheet)
+    ds.df = ds.df.rename(columns={"a": "改名"})
+    ds.y_col_name = "改名"
+    ds.df.iloc[0, 2] = 50
+    ctx.fire_datasets_changed()
+    link, = book.links
+    assert manager.state(link) == links.CONFLICT
+    if take:
+        assert manager.take_into_sheet(link) is None
+        assert sheet.cell(0, 2) == 50 and sheet.column_name(1) == "改名" and ds.y_col_name == "改名"
+    else:
+        manager.restore_from_sheet(link)
+        assert list(ds.df.columns) == ["t", "a", "b"] and ds.y_col_name == "a" and list(ds.df["b"]) == [5, 6, 7]
+    assert manager.state(link) == links.OK

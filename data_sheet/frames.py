@@ -177,8 +177,22 @@ def pair_columns(cols, roles):
 
 def make_link(sheet, x_col, y_col, first_row, last_row, header_row):
     """データセットにまだ結び付いていないつながり(dataset_id は空)。"""
+    return _link(sheet, (x_col, y_col), first_row, last_row, header_row)
+
+
+def make_merged_link(sheet, cols, roles, first_row, last_row, header_row):
+    """使う列を全部1つのデータセットに入れるつながり。並びは、描く X、Y の列、残りの X。Y が無ければ None。"""
+    pairs = pair_columns(cols, roles)
+    if not pairs:
+        return None
+    x_col = pairs[0][0]
+    others = [col for col, role in zip(cols, roles) if role == X and col != x_col]
+    return _link(sheet, [x_col] + [y for _x, y in pairs] + others, first_row, last_row, header_row)
+
+
+def _link(sheet, cols, first_row, last_row, header_row):
     columns = []
-    for col in (x_col, y_col):
+    for col in cols:
         column = LinkColumn(None if col is None else sheet.columns[col].id, "")
         column.title = "" if col is None else _header_text(sheet, col, header_row)
         columns.append(column)

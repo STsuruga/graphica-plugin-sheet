@@ -74,9 +74,19 @@ class PlotDialog(QDialog):
             self.table.setCellWidget(row, 2, combo)
             self.table.setItem(row, 3, QTableWidgetItem())
         layout.addWidget(self.table, 1)
-        hint = QLabel("Y の列ごとにデータセットを1つ作ります。Y は、左にあるいちばん近い X と組みます。")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+        choice = QHBoxLayout()
+        choice.addWidget(QLabel("データセット"))
+        choice.addSpacing(8)
+        self.split_radio, self.merge_radio = QRadioButton("列ごとに分ける"), QRadioButton("1つにまとめる")
+        for radio in (self.split_radio, self.merge_radio):
+            choice.addWidget(radio)
+        choice.addStretch(1)
+        layout.addLayout(choice)
+        self.split_radio.setChecked(True)
+        self.merge_radio.toggled.connect(self._refresh)
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        layout.addWidget(self.hint)
 
         self.link_check = QCheckBox("シートと連動する(シートの編集をグラフに反映)")
         self.link_check.setChecked(True)
@@ -96,9 +106,14 @@ class PlotDialog(QDialog):
     def roles(self):
         return [combo.currentData() for combo in self.role_combos]
 
+    def is_merged(self):
+        return self.merge_radio.isChecked() and self.roles().count(frames.Y) > 1
+
     def make_links(self):
         header = self.first_row if self.header_check.isChecked() else None
         first = self.first_row + (header is not None)
+        if self.is_merged():
+            return [frames.make_merged_link(self.sheet, self.cols, self.roles(), first, self.last_row, header)]
         return [frames.make_link(self.sheet, x, y, first, self.last_row, header)
                 for x, y in frames.pair_columns(self.cols, self.roles())]
 
@@ -115,7 +130,16 @@ class PlotDialog(QDialog):
             self.table.item(row, 1).setText(titles[self.sheet.columns[col].id])
             sample = [display_text(v) for v in self.sheet.columns[col].cells[first:end] if v is not None][:4]
             self.table.item(row, 3).setText(", ".join(sample) or "(空)")
+        several = self.roles().count(frames.Y) > 1
+        self.split_radio.setEnabled(several)
+        self.merge_radio.setEnabled(several)
         made = self.make_links()
+        if self.is_merged():
+            title = frames.title_of(self.sheet, made[0].columns[1], made[0].header_row)
+            self.hint.setText(f"グラフに描くのは「{title}」の1本です。ほかの列も中に入り、"
+                              "Graphica のプロパティの「Y軸の列」で切り替えられます。")
+        else:
+            self.hint.setText("Y の列ごとに1つ作ります。Y は、左にあるいちばん近い X と組みます。")
         lost = sum(frames.build_frame(self.sheet, link).lost for link in made)
         text = f"{len(made)} 個のデータセットを作ります。" if made else "Y の列を1つ以上選んでください。"
         if lost:

@@ -452,6 +452,27 @@ def test_plot_dialog_roles(make, monkeypatch, no_boxes):
     assert list(a.x_data) == [0, 1] and list(b.x_data) == [0, 2] and w.book.links == []
 
 
+def test_plot_dialog_can_merge_the_columns(make, monkeypatch, no_boxes):
+    w = make([["t", "a", "b"], [0, 1, 2], [1, 3, 4]])
+
+    def change(dialog):
+        assert dialog.split_radio.isChecked() and "2 個" in dialog.summary.text()
+        dialog.merge_radio.setChecked(True)
+        assert "1 個" in dialog.summary.text() and "「a」" in dialog.hint.text()
+        dialog.role_combos[2].setCurrentIndex(dialog.role_combos[2].findData("-"))
+        assert not dialog.merge_radio.isEnabled() and not dialog.is_merged()   # Y が1列なら選ぶ意味が無い
+        dialog.role_combos[2].setCurrentIndex(dialog.role_combos[2].findData("y"))
+
+    accept(monkeypatch, dialogs.PlotDialog, change)
+    w.plot_selection()
+    ds, = w.ctx.datasets()
+    assert (list(ds.df.columns), ds.y_col_name) == (["t", "a", "b"], "a")
+    w.grid.set_active(1, 2)
+    type_text(w, "7")
+    press(w, K.Key_Return)
+    assert list(ds.df["b"]) == [7, 4]
+
+
 def test_plot_of_nothing_is_refused(make, no_boxes):
     w = make()
     w.plot_selection()
