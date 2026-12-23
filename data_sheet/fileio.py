@@ -14,13 +14,13 @@ DELIMITERS = (("\t", "タブ"), (",", "カンマ"), (";", "セミコロン"), (W
 ENCODINGS = (("utf-8-sig", "UTF-8"), ("cp932", "Shift_JIS (cp932)"), ("utf-16", "UTF-16"), ("latin-1", "Latin-1"))
 TEXT_EXTENSIONS = (".csv", ".txt", ".tsv", ".dat")
 EXCEL_EXTENSIONS = (".xlsx", ".xlsm", ".xls")
+XLSX_MAX_ROWS, XLSX_MAX_COLUMNS = 1_048_576, 16_384
 _SAMPLE_LINES = 400
 _ILLEGAL_XLSX = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 class FileError(Exception):
     """利用者に見せるメッセージを持つ。"""
-XLSX_MAX_ROWS, XLSX_MAX_COLUMNS = 1_048_576, 16_384
 
 
 @dataclass
