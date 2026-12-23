@@ -1,4 +1,4 @@
-"""セルの値。None(空)・数値・文字列・真偽値・日時のどれか。型は列ではなくセルごとに持つ。"""
+"""セルの値。None(空)・数値・文字列・真偽値・日時・数式のエラーのどれか。型は列ではなくセルごとに持つ。"""
 import datetime as dt
 import math
 import re
@@ -12,6 +12,11 @@ _DATE = re.compile(
     r"(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6})\d*)?)?)?",
     re.ASCII,
 )
+
+
+class CellError(str):
+    """数式の結果のエラー(#DIV/0! など)。文字の一種なので、グラフでは欠損になる。"""
+    __slots__ = ()
 
 
 def is_number(value):
