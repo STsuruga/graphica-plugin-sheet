@@ -20,7 +20,7 @@ from data_sheet import dialogs, links, style_menus
 from data_sheet import window as window_module
 from data_sheet.styles import PLAIN, Style
 from data_sheet.workbook import AddSheet, ChangeStyles, SetCells
-from driver import K, LEFT, M
+from driver import K, LEFT, M, wait_until
 
 ROLE = Qt.ItemDataRole
 BOLD = Style(bold=True)
@@ -718,8 +718,8 @@ def test_searching_starts_after_a_pause(drive):
     act(d, "find")
     d.w.find_bar.text_edit.setText("21")
     assert d.w.model.found != {(1, 1)}
-    QTest.qWait(220)
-    assert d.w.model.found == {(1, 1)} and d.w.grid.active() == (1, 1) and count(d) == "1 / 1 件"
+    assert wait_until(lambda: d.w.model.found == {(1, 1)})   # 待ち時間は、探すのにかかった時間で延びる
+    assert d.w.grid.active() == (1, 1) and count(d) == "1 / 1 件"
     search(d, "none")
     assert count(d) == "見つかりません" and d.w.grid.active() == (1, 1)
     d.w.find_step(1)
@@ -770,15 +770,14 @@ def test_found_cells_follow_edits_and_sheets(drive):
     d.at(2, 0)
     d.type("apple")
     d.key(K.Key_Return)
-    QTest.qWait(260)
-    assert d.w.model.found == {(0, 0), (1, 0), (2, 0), (3, 0)} and count(d) == "4 / 4 件"
+    assert wait_until(lambda: d.w.model.found == {(0, 0), (1, 0), (2, 0), (3, 0)})
+    assert count(d) == "4 / 4 件"
     assert d.w.grid.active() == (3, 0)      # 編集のあとの探し直しでは、セルを移らない
     d.w._edit_cell(0, 0, "z")
     d.w.find_step(1)                        # 探し直す前に押しても、古い所へは行かない
     assert d.w.grid.active() == (1, 0)
     d.w.undo()
-    QTest.qWait(260)
-    assert count(d) == "2 / 4 件"
+    assert wait_until(lambda: count(d) == "2 / 4 件")
     d.w.tabs.setCurrentIndex(1)
     assert d.w.model.found == {(1, 0)} and count(d) == "1 件"
     d.w.find_step(1)

@@ -1,4 +1,6 @@
 """画面のテストで、マウスとキーで表を動かす道具。"""
+import time
+
 from data_sheet import fileio
 from data_sheet.window import SheetWindow
 from graphica.plugin.testing import FakePluginContext
@@ -10,6 +12,14 @@ from PySide6.QtWidgets import QApplication
 K, M = Qt.Key, Qt.KeyboardModifier
 LEFT = Qt.MouseButton.LeftButton
 TABLE = [[1, 10], [2, 20], [3, 30]]
+
+
+def wait_until(condition, seconds=5):
+    """condition が成り立つまで待つ。決まった時間だけ待つと、遅いマシン(CI)で落ちる。"""
+    limit = time.monotonic() + seconds
+    while not condition() and time.monotonic() < limit:
+        QTest.qWait(10)
+    return condition()
 
 
 class Driver:
