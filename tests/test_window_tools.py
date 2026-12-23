@@ -20,7 +20,7 @@ from data_sheet import dialogs, links, style_menus
 from data_sheet import window as window_module
 from data_sheet.styles import PLAIN, Style
 from data_sheet.workbook import AddSheet, ChangeStyles, SetCells
-from test_formula_window import K, LEFT, M, Driver, drive  # noqa: F401
+from driver import K, LEFT, M
 
 ROLE = Qt.ItemDataRole
 BOLD = Style(bold=True)

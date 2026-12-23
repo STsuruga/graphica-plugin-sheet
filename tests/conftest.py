@@ -36,3 +36,22 @@ def qapp():
         return
     app = QApplication.instance() or QApplication([])
     yield app
+
+
+@pytest.fixture
+def drive(monkeypatch):
+    """データシートのウィンドウを作る関数。知らせの文字は notes に入る。"""
+    from driver import Driver
+    made = []
+
+    def build(*args, **kwargs):
+        made.append(Driver(*args, **kwargs))
+        made[-1].notes = []
+        monkeypatch.setattr(made[-1].w, "_notify", made[-1].notes.append)
+        return made[-1]
+
+    yield build
+    for d in made:
+        d.w.hide()
+        d.w.deleteLater()
+    QApplication.processEvents()

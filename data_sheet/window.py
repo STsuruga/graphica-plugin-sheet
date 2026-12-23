@@ -495,7 +495,6 @@ class SheetWindow(QWidget):
         if self.model.sheet is not sheet:
             self._remember_view()
             self.model.set_sheet(sheet)
-            self._freeze_view()
             self._find_rects = None
             self.find_bar.set_scope("")
             self._apply_column_widths()
@@ -530,6 +529,7 @@ class SheetWindow(QWidget):
             header.resizeSection(col, widths.get(column.id, DEFAULT_COLUMN_WIDTH) if column else DEFAULT_COLUMN_WIDTH)
         header.blockSignals(False)
         self.grid.updateGeometries()
+        self._freeze_view()  # 固定できる数は列の幅で決まるので、幅の後に
 
     def _width_changed(self, col, _old, new):
         if col < self.sheet.column_count:
