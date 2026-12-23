@@ -20,7 +20,7 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
 ## 構成(data_sheet/)
 - Qt にも本体にも依存しない: address / values / workbook(データと履歴)/ ranges / fileio / storage
 - frames(シートの範囲 → DataFrame)、links(データセットとの連動。状態は ok / conflict / dormant / broken)
-- 画面: grid(表)/ buttons / dialogs / window
+- 画面: grid(表)/ buttons / dialogs / window / taskbar(シートの窓をタスクバーに出す)
 
 ### 壊しやすい約束
 - 行は id で追う。id が df の index になるので、途中に行を入れても本体のマスク(index ラベル)がずれない。
@@ -29,6 +29,8 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
 - 保存用の変換は大きな表で時間がかかるので、revision が変わったときだけ渡す。
 - 読めない版のデータが入ったプロジェクトでは編集を止め、上書きしない。
 - SheetModel.flags は選択のたびにセルの数だけ呼ばれる。見出しで initStyleOptionForIndex を使わない(5万行の全選択が 4 秒 → 0.03 秒)。
+- taskbar は最初の表示より前に呼ぶ。widget.winId() を使うと、本体のタブまで OS の窓に変わる。
+- GridView.paintEvent で QPainter を同時に2つ作らない(落ちる)。
 - 選択の起点は currentIndex のまま、広げた先は GridView._extent。
 
 ## コマンド
