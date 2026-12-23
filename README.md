@@ -60,4 +60,4 @@ API 2.3 を含む版が PyPI に出たら、`graphica-plot` は PyPI から入�
 
 ## ライセンス
 
-MIT([LICENSE](LICENSE))
+MIT([LICENSE](LICENSE))。ボタンのアイコンは [Tabler Icons](https://tabler.io/icons)(MIT)です。

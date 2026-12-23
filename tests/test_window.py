@@ -447,3 +447,19 @@ def test_text_options_dialog(make, tmp_path):
     assert dialog.table_data.rows == [["1;2"], ["3;4"]]
     dialog.delimiter_combo.setCurrentIndex(dialog.delimiter_combo.findData(";"))
     assert dialog.table_data.rows == [[1, 2], [3, 4]] and dialog.preview.columnCount() == 2
+
+
+def test_buttons_have_icons_that_follow_the_theme(make, monkeypatch):
+    from PySide6.QtCore import QEvent
+    from data_sheet.buttons import IconButton
+    w = make()
+    buttons = w.findChildren(IconButton)
+    assert len(buttons) == 8 and all(not b.icon().isNull() for b in buttons)
+
+    def pixels(button):
+        return button.icon().pixmap(button.iconSize()).toImage()
+
+    before = pixels(buttons[0])
+    monkeypatch.setattr(window_module.ui, "theme_color", lambda _name: "#ff0000")
+    QApplication.sendEvent(buttons[0], QEvent(QEvent.Type.StyleChange))
+    assert pixels(buttons[0]) != before

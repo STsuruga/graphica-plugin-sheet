@@ -10,14 +10,16 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
 - このリポジトリ専用。Graphica 本体とほかのプラグインは変更しない。足りない拡張点は、ユーザーの了承を得て本体の Issue とハブの note に書く。
 - 本体から import するのは graphica.plugin / graphica.plugin.testing と、画面では graphica.plugin.ui だけ。操作は ctx を通す。
 - 依存は本体同梱のパッケージのみ。プラグイン内は相対 import。数式の評価(v0.2)に eval / exec を使わない。
-- ボタンの様式は、本体の QSS が見る動的プロパティ primaryButton / ghostButton を付けているだけ。本体で名前が変わっても普通のボタンになる。
+- ボタンは buttons.IconButton(アイコンと枠付き。文字だけのボタンは押せる場所に見えないので使わない)。
+  主ボタンは本体の QSS が見る動的プロパティ primaryButton を付けているだけで、本体で名前が変わっても普通のボタンになる。
+- アイコンは Tabler Icons(MIT)を icons/ に同梱する。本体の icon_utils は内部なので使わない。
 - ウィンドウ(トップレベル)に `_toast` という名前を持たせない。本体の show_toast が同じ名前の属性を使う。
 - 画面の言い方は本体と Excel にそろえる(エクスポート、列名、連動)。
 
 ## 構成(data_sheet/)
 - Qt にも本体にも依存しない: address / values / workbook(データと履歴)/ ranges / fileio / storage
 - frames(シートの範囲 → DataFrame)、links(データセットとの連動。状態は ok / conflict / dormant / broken)
-- 画面: grid(表)/ dialogs / window
+- 画面: grid(表)/ buttons / dialogs / window
 
 ### 壊しやすい約束
 - 行は id で追う。id が df の index になるので、途中に行を入れても本体のマスク(index ラベル)がずれない。

@@ -6,12 +6,13 @@ from graphica.plugin import ui
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMenu, QMenuBar, QMessageBox, QPushButton, QSizePolicy,
-    QTabBar, QToolBar, QToolButton, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMenu, QMenuBar, QMessageBox,
+    QTabBar, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import fileio, frames, links, ranges, storage
 from .address import cell_label, column_letters, range_label
+from .buttons import IconButton
 from .dialogs import DatasetsDialog, ExportDialog, LinksDialog, PlotDialog, TextOptionsDialog
 from .grid import DEFAULT_COLUMN_WIDTH, GridView, SheetModel
 from .values import display_text, from_foreign, parse_text
@@ -27,30 +28,20 @@ _READ_FILTER = "表のファイル (*.csv *.txt *.tsv *.dat *.xlsx *.xlsm *.xls)
 _STATISTICS_DELAY_MS = 60
 
 
-def _style_button(button, role):
-    """本体のボタンの様式(テーマの色に追従する)に合わせる。role は "primary" か "ghost"。"""
-    button.setProperty(f"{role}Button", True)
-    button.setCursor(Qt.CursorShape.PointingHandCursor)
-    if role == "ghost":
-        button.setMinimumWidth(button.fontMetrics().horizontalAdvance(button.text()) + 24)
-
-
 class NoticeBar(QWidget):
-    """表の上に出す知らせ。buttons は (文字, 様式, 押したときの関数)。"""
+    """表の上に出す知らせ。buttons は (文字, アイコン, 押したときの関数)で、最初の1つを強調する。"""
 
-    def __init__(self, buttons, parent=None):
+    def __init__(self, buttons, parent=None, primary=True):
         super().__init__(parent)
         row = QHBoxLayout(self)
         row.setContentsMargins(22, 9, 14, 9)
-        row.setSpacing(4)
+        row.setSpacing(8)
         self.label = QLabel()
         self.label.setWordWrap(True)
         row.addWidget(self.label, 1)
         self.buttons = []
-        for text, role, slot in buttons:
-            button = QPushButton(text)
-            _style_button(button, role)
-            button.clicked.connect(slot)
+        for text, icon, slot in buttons:
+            button = IconButton(text, icon, slot, primary=primary and not self.buttons)
             row.addWidget(button)
             self.buttons.append(button)
         self.hide()
@@ -101,10 +92,10 @@ class SheetWindow(QWidget):
             widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             widget.customContextMenuRequested.connect(slot)
 
-        self.conflict_bar = NoticeBar((("シートに反映", "primary", self._take_conflict),
-                                       ("シートの値に戻す", "ghost", self._restore_conflict),
-                                       ("連動を解除", "ghost", self._cut_conflict)), self)
-        self.stale_bar = NoticeBar((("閉じる", "ghost", lambda: self.manager.dismiss_stale()),), self)
+        self.conflict_bar = NoticeBar((("シートに反映", "download", self._take_conflict),
+                                       ("シートの値に戻す", "arrow-back-up", self._restore_conflict),
+                                       ("連動を解除", "unlink", self._cut_conflict)), self)
+        self.stale_bar = NoticeBar((("閉じる", "x", lambda: self.manager.dismiss_stale()),), self, primary=False)
         self.locked_bar = NoticeBar((), self)
 
         self.tabs = QTabBar(self)
@@ -128,7 +119,7 @@ class SheetWindow(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.setMenuBar(self.menu_bar)
-        layout.addWidget(self.toolbar)
+        layout.addLayout(self.toolbar)
         for bar in (self.locked_bar, self.conflict_bar, self.stale_bar):
             layout.addWidget(bar)
         layout.addWidget(self.grid, 1)
@@ -157,8 +148,7 @@ class SheetWindow(QWidget):
     def _build_actions(self):
         self.menu_bar = QMenuBar(self)
         self.menu_bar.setNativeMenuBar(False)
-        self.toolbar = QToolBar(self)
-        self.toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.toolbar = QHBoxLayout()
         self.actions_by_name = {}
         std = QKeySequence.StandardKey
         menus = (
@@ -227,20 +217,16 @@ class SheetWindow(QWidget):
         self.actions_by_name["redo"].setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
         self.actions_by_name["insert"].setShortcuts([QKeySequence("Ctrl++"), QKeySequence("Ctrl+Shift++"),
                                                      QKeySequence("Ctrl+Shift+;")])
-        self.toolbar.setMovable(False)
-        self.toolbar.setContentsMargins(4, 2, 8, 2)
-        for name, text in (("open", "開く"), ("export", "エクスポート"), ("links", "連動")):
-            button_action = self.actions_by_name[name]
-            button_action.setIconText(text)
-            self.toolbar.addAction(button_action)
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.toolbar.addWidget(spacer)
-        self.plot_button = QPushButton("選択範囲をプロット")
-        self.plot_button.setToolTip("選んだ列からグラフを作る(Ctrl+Enter)")
-        _style_button(self.plot_button, "primary")
-        self.plot_button.clicked.connect(lambda: self.plot_selection())
-        self.toolbar.addWidget(self.plot_button)
+        self.toolbar.setContentsMargins(8, 7, 14, 7)
+        self.toolbar.setSpacing(8)
+        for text, icon, slot, tip in (
+                ("開く", "folder", self.open_files, "csv / txt / xlsx などを開く(Ctrl+O)"),
+                ("エクスポート", "file-export", self.export, "csv / xlsx に保存(Ctrl+S)"),
+                ("連動", "link", self.show_links, "グラフのデータセットとの連動を管理")):
+            self.toolbar.addWidget(IconButton(text, icon, slot, tool_tip=tip))
+        self.toolbar.addStretch(1)
+        self.toolbar.addWidget(IconButton("選択範囲をプロット", "chart-line", self.plot_selection, primary=True,
+                                          tool_tip="選んだ列からグラフを作る(Ctrl+Enter)"))
 
     def _popup(self, names, position):
         menu = QMenu(self)

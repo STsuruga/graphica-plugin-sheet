@@ -34,3 +34,4 @@ def test_zip_installs(tmp_path):
     with open(os.path.join(ROOT, "data_sheet", "plugin.json"), encoding="utf-8") as f:
         assert json.load(f)["version"] in os.path.basename(path)
     assert (target / "data_sheet" / "window.py").exists()
+    assert (target / "data_sheet" / "icons" / "link.svg").exists()
