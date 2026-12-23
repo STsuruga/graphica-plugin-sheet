@@ -74,6 +74,12 @@ class NoticeBar(QWidget):
         self.setVisible(bool(text))
 
 
+class SheetTabs(QTabBar):
+    def minimumSizeHint(self):
+        # 既定の最小幅はタブ1つより広く、シートが少ないと「+」との間が空く
+        return super().minimumSizeHint().boundedTo(self.sizeHint())
+
+
 class SheetWindow(QWidget):
     def __init__(self, ctx):
         super().__init__(ctx.parent_widget, Qt.WindowType.Window)
@@ -120,7 +126,7 @@ class SheetWindow(QWidget):
         self.stale_bar = NoticeBar((("閉じる", "x", lambda: self.manager.dismiss_stale()),), self, recommend=False)
         self.locked_bar = NoticeBar((), self)
 
-        self.tabs = QTabBar(self)
+        self.tabs = SheetTabs(self)
         self.tabs.setMovable(True)
         self.tabs.setExpanding(False)
         self.tabs.setShape(QTabBar.Shape.RoundedSouth)

@@ -590,3 +590,16 @@ def test_calling_the_sheet_restores_a_minimized_window(make):
     finally:
         type(ctx).parent_widget = original
         parent.deleteLater()
+
+
+def test_add_button_sits_next_to_the_last_tab(make):
+    w = make()
+    for _ in range(3):
+        QApplication.processEvents()
+        gap = w.add_button.geometry().left() - w.tabs.mapTo(w, w.tabs.tabRect(w.tabs.count() - 1).topRight()).x()
+        assert 0 <= gap <= 12
+        w.add_sheet()
+    for _ in range(30):
+        w.add_sheet()
+    QApplication.processEvents()
+    assert w.add_button.geometry().right() < w.address_label.geometry().left() + 1 and w.width() < 1200

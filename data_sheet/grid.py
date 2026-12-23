@@ -174,7 +174,7 @@ class ColumnHeader(QHeaderView):
         half = self.height() // 2
         editor = QLineEdit(self.viewport())
         editor.setText(self.model().sheet.column_name(section))
-        editor.setPlaceholderText("名前")
+        editor.setAccessibleName("列名")
         editor.setGeometry(QRect(self.sectionViewportPosition(section), half - 2,
                                  max(self.sectionSize(section), 80), self.height() - half + 2))
         editor.installEventFilter(self)
