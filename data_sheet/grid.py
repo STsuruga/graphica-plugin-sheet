@@ -369,6 +369,18 @@ class ColumnHeader(FrozenHeader):
 class CellDelegate(QStyledItemDelegate):
     """確定のしかたを Excel に合わせる。打ち始めた編集では矢印キーで確定して移り、F2 の編集では文字の中を動く。"""
 
+    def paint(self, painter, option, index):
+        selected = QStyle.StateFlag.State_Selected
+        if not option.state & selected or index.data(Qt.ItemDataRole.BackgroundRole) is None:
+            super().paint(painter, option, index)
+            return
+        # 塗ったセルは、選んでいる間も塗りの色が分かるようにする(付けた色をその場で確かめられる)
+        option.state &= ~selected
+        super().paint(painter, option, index)
+        shade = QColor(ui.theme_color("accent"))
+        shade.setAlpha(60)
+        painter.fillRect(option.rect, shade)
+
     def createEditor(self, parent, option, index):
         view = self.parent()
         editor = FormulaInput(view, parent)

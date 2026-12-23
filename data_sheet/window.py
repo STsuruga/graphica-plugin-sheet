@@ -45,13 +45,28 @@ def _keep_formula(text):
 
 
 class HeaderBar(QWidget):
-    """メニューの下の帯。左に操作、右に主ボタン。"""
+    """メニューの下の帯。左に操作、右に主ボタン。幅が足りなければ、メニューにもある optional を隠す。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.row = QHBoxLayout(self)
         self.row.setContentsMargins(10, 7, 10, 8)
         self.row.setSpacing(6)
+        self.optional = QWidget()
+        self.optional_row = QHBoxLayout(self.optional)
+        self.optional_row.setContentsMargins(10, 0, 10, 0)
+        self.optional_row.setSpacing(6)
+
+    def minimumSizeHint(self):
+        size = super().minimumSizeHint()
+        if not self.optional.isHidden():
+            size.setWidth(size.width() - self.optional.sizeHint().width() - self.row.spacing())
+        return size
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        needed = self.minimumSizeHint().width() + self.optional.sizeHint().width() + self.row.spacing()
+        self.optional.setVisible(self.width() >= needed)
 
     def paintEvent(self, _event):
         painter = QPainter(self)
@@ -309,7 +324,6 @@ class SheetWindow(QWidget):
                 ("エクスポート", "file-export", self.export, "csv / xlsx に保存(Ctrl+S)"),
                 ("連動", "link", self.show_links, "グラフのデータセットとの連動を管理")):
             self.header_bar.row.addWidget(IconButton(text, icon, slot, tool_tip=tip))
-        self.header_bar.row.addSpacing(10)
         self.format_button = IconButton("ユーザー設定", "number", self.choose_format, tool_tip="表示形式(Ctrl+1)")
         self.format_button.setFixedWidth(self.format_button.sizeHint().width())  # 名前の長さで隣が動かないようにする
         self.bold_button = IconButton("", "bold", self.toggle_bold, tool_tip="太字(Ctrl+B)")
@@ -320,8 +334,8 @@ class SheetWindow(QWidget):
                        IconButton("", "decimal-less", lambda: self.change_decimals(-1), tool_tip="小数点以下の桁数を減らす"),
                        self.bold_button, self.color_button, self.fill_color_button):
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # 押した後も、表のキー操作を続けられるようにする
-            self.header_bar.row.addWidget(button)
-        self.header_bar.row.addSpacing(10)
+            self.header_bar.optional_row.addWidget(button)
+        self.header_bar.row.addWidget(self.header_bar.optional)
         self.header_bar.row.addWidget(IconButton("", "search", self.open_find, tool_tip="検索(Ctrl+F)、置換(Ctrl+H)"))
         self.header_bar.row.addStretch(1)
         self.header_bar.row.addWidget(IconButton("プロット", "chart-line", self.plot_selection, role="primary",
@@ -1027,7 +1041,9 @@ class SheetWindow(QWidget):
             self._change_styles("小数点以下の桁数", format=changed)
 
     def _open_under(self, button, menu):
-        menu.exec(button.mapToGlobal(QPoint(0, button.height() + 2)))
+        bar = self.header_bar  # 幅が狭くてボタンを隠しているときは、帯の左端から出す
+        menu.exec(button.mapToGlobal(QPoint(0, button.height() + 2)) if button.isVisible()
+                  else bar.mapToGlobal(QPoint(10, bar.height())))
         menu.deleteLater()
 
     def choose_format(self):
