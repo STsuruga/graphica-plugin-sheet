@@ -1,0 +1,16 @@
+name: test
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      # プラグイン API 2.3 を含む版が PyPI に出るまでは、本体の PR から入れる。出たら graphica-plot>=<その版>,<3 に替える
+      - name: Install Graphica and test deps
+        run: |
+          pip install "graphica-plot @ git+https://github.com/STsuruga/Graphica@refs/pull/170/head#subdirectory=Graphica_project"
+          pip install -r requirements-dev.txt
+      - run: bash scripts/run_tests.sh
+        shell: bash
