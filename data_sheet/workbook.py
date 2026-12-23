@@ -2,10 +2,15 @@
 
 変更はすべて Workbook.run(command) を通す。行と列は番号で指すが、それぞれ変わらない id も持つ:
 - 行の id はデータセットの df の index になる。途中に行を挿入しても、本体の「除外した行」が指す行がずれない。
+- 数式は Column.formulas に置き、cells には計算した値を入れる。値を読む側(グラフ・統計など)は数式を知らなくてよい。
+  コピーや編集のように中身ごと扱う側は content / content_block を使う(数式のセルでは Formula が返る)。
 - 列の id はデータセットとのつながり(Link)が使う。列を動かしても、つながりが切れない。
 """
 from collections import namedtuple
 from dataclasses import dataclass, field
+
+from .formula import Formula, formula_text, looks_like_formula, move_formula, parse_formula
+from .recalc import Engine
 
 HISTORY_LIMIT = 200
 
@@ -18,6 +23,7 @@ class Column:
     id: int
     name: str = ""
     cells: list = field(default_factory=list)
+    formulas: dict = field(default_factory=dict)  # {行の id: Formula}
 
 
 class Sheet:
@@ -54,6 +60,23 @@ class Sheet:
         if col < len(self.columns) and row < len(self.row_ids):
             return self.columns[col].cells[row]
         return None
+
+    def formula(self, row, col):
+        if col < len(self.columns) and row < len(self.row_ids):
+            return self.columns[col].formulas.get(self.row_ids[row])
+        return None
+
+    def content(self, row, col):
+        """数式のセルなら Formula、そうでなければ値。"""
+        return self.formula(row, col) or self.cell(row, col)
+
+    def content_block(self, r0, c0, r1, c1):
+        if not any(column.formulas for column in self.columns[c0:c1 + 1]):
+            return self.block(r0, c0, r1, c1)
+        return [[self.content(r, c) for c in range(c0, c1 + 1)] for r in range(r0, r1 + 1)]
+
+    def has_formulas(self):
+        return any(column.formulas for column in self.columns)
 
     def column_name(self, col):
         return self.columns[col].name if col < len(self.columns) else ""
@@ -108,8 +131,17 @@ class Sheet:
         return ids
 
     def put_block(self, r0, c0, block):
+        """数式のセルの値は、このあとの再計算で入る。"""
+        ids = self.row_ids[r0:r0 + len(block)]
         for offset, column in enumerate(self.columns[c0:c0 + len(block[0])]):
-            column.cells[r0:r0 + len(block)] = [row[offset] for row in block]
+            values = [row[offset] for row in block]
+            if column.formulas:
+                for row_id in ids:
+                    column.formulas.pop(row_id, None)
+            if any(type(value) is Formula for value in values):
+                column.formulas.update((i, value) for i, value in zip(ids, values) if type(value) is Formula)
+                values = [None if type(value) is Formula else value for value in values]
+            column.cells[r0:r0 + len(block)] = values
 
 
 @dataclass
@@ -177,6 +209,7 @@ class Workbook:
         self.active_id = self.sheets[0].id if self.sheets else None
         self.revision = 0      # 保存するものが変わるたびに増える
         self.listeners = []    # callback(changes)
+        self.engine = Engine(self)
         self._undo = []
         self._redo = []
         if not self.sheets:
@@ -210,6 +243,54 @@ class Workbook:
     @property
     def active(self):
         return self.sheet(self.active_id) or self.sheets[0]
+
+    # 数式
+
+    def sheet_name(self, sheet_id):
+        sheet = self.sheet(sheet_id)
+        return None if sheet is None else sheet.name
+
+    def sheet_id_named(self, name):
+        return next((s.id for s in self.sheets if s.name.casefold() == name.casefold()), None)
+
+    def read_formula(self, text, row, col):
+        """「=…」と書かれた文字の Formula。式でなければ None、読めなければ FormulaSyntaxError。"""
+        return self.formula_from(text, row, col, self.sheet_id_named)
+
+    @staticmethod
+    def formula_from(text, row, col, sheet_id_of):
+        if not isinstance(text, str) or not looks_like_formula(text):
+            return None
+        return parse_formula(text, row, col, sheet_id_of)
+
+    def text_of(self, formula, row, col):
+        return formula_text(formula, row, col, self.sheet_name)
+
+    def move_references(self, sheet_id, move, place):
+        """全部の数式の参照を付け替える。行・列の増減の後に呼び、place は今の番地から前の番地を求める関数。
+
+        変えた式の [(列, 行の id, 前の Formula)] を返す(restore_formulas で元に戻せる)。
+        """
+        before = []
+        for sheet in self.sheets:
+            for col, column in enumerate(sheet.columns):
+                if not column.formulas:
+                    continue
+                for row, row_id in enumerate(sheet.row_ids):
+                    formula = column.formulas.get(row_id)
+                    if formula is None or not formula.refs:
+                        continue
+                    old = place(sheet.id, row, col) if sheet.id == sheet_id else (row, col)
+                    moved = move_formula(formula, old, (row, col), sheet.id, sheet.id, move)
+                    if moved is not formula:
+                        before.append((column, row_id, formula))
+                        column.formulas[row_id] = moved
+        return before
+
+    @staticmethod
+    def restore_formulas(before):
+        for column, row_id, formula in before:
+            column.formulas[row_id] = formula
 
     def is_blank(self):
         return not self.links and all(s.is_empty() for s in self.sheets) and len(self.sheets) == 1
@@ -262,6 +343,8 @@ class Workbook:
 
     def _emit(self, changes):
         self.revision += 1
+        changes = changes + self.engine.recalculate(changes)
+        changes = [change for change in changes if change.kind != "formulas"]
         for listener in list(self.listeners):
             listener(changes)
 
@@ -284,7 +367,7 @@ class SetCells:
         rows, cols = len(self.block), len(self.block[0])
         sheet.ensure_size(self.r0 + rows, self.c0 + cols)
         if self._old is None:
-            self._old = sheet.block(self.r0, self.c0, self.r0 + rows - 1, self.c0 + cols - 1)
+            self._old = sheet.content_block(self.r0, self.c0, self.r0 + rows - 1, self.c0 + cols - 1)
         return self._put(sheet, self.block)
 
     def undo(self, book):
@@ -293,6 +376,60 @@ class SetCells:
     def _put(self, sheet, block):
         sheet.put_block(self.r0, self.c0, block)
         return [Change("cells", sheet.id, (self.r0, self.r0 + len(block) - 1), (self.c0, self.c0 + len(block[0]) - 1))]
+
+
+class MoveCells:
+    """切り取って貼り付ける。動かした数式は同じ番地を指し続け、動かしたセルを指す数式は新しい場所を指す(Excel と同じ)。"""
+
+    def __init__(self, source, target, text="切り取って貼り付け"):
+        """source は (シートの id, 最初の行, 最後の行, 列の並び)、target は (シートの id, 行, 列)。"""
+        self.source, self.target, self.text = source, target, text
+
+    def do(self, book):
+        (source_id, r0, r1, cols), (target_id, row, col) = self.source, self.target
+        source, target = book.sheet(source_id), book.sheet(target_id)
+        source.ensure_size(r1 + 1, max(cols) + 1)
+        target.ensure_size(row + r1 - r0 + 1, col + len(cols))
+        self._old = target.content_block(row, col, row + r1 - r0, col + len(cols) - 1)
+        self._cut = [source.content_block(r0, c, r1, c) for c in cols]
+        place = {c: col + i for i, c in enumerate(cols)}
+
+        def move(sheet_id, rows, columns):
+            """動かした範囲にすっかり入っている参照だけを動かす。"""
+            if sheet_id == source_id and rows and columns and r0 <= rows[0] and rows[1] <= r1:
+                places = [place.get(c) for c in range(columns[0], columns[1] + 1)] if columns[1] - columns[0] < len(cols) \
+                    else [None]
+                if None not in places and places[-1] - places[0] == len(places) - 1:
+                    return target_id, (rows[0] + row - r0, rows[1] + row - r0), (places[0], places[-1])
+            return sheet_id, rows, columns
+
+        self._formulas = book.move_references(source_id, move, lambda _sheet_id, r, c: (r, c))
+        block = [[_carried(source.content(r, c), (r, c), (row + r - r0, col + i), source_id, target_id)
+                  for i, c in enumerate(cols)] for r in range(r0, r1 + 1)]
+        for c in cols:
+            source.put_block(r0, c, [[None]] * (r1 - r0 + 1))
+        target.put_block(row, col, block)
+        return self._changes()
+
+    def undo(self, book):
+        (source_id, r0, _r1, cols), (target_id, row, col) = self.source, self.target
+        book.sheet(target_id).put_block(row, col, self._old)
+        for c, cells in zip(cols, self._cut):
+            book.sheet(source_id).put_block(r0, c, cells)
+        book.restore_formulas(self._formulas)
+        return self._changes()
+
+    def _changes(self):
+        (source_id, r0, r1, cols), (target_id, row, col) = self.source, self.target
+        changes = [Change("cells", source_id, (r0, r1), (c, c)) for c in cols]
+        changes.append(Change("cells", target_id, (row, row + r1 - r0), (col, col + len(cols) - 1)))
+        return changes + ([Change("formulas", 0)] if self._formulas else [])
+
+
+def _carried(content, old, new, old_sheet, new_sheet):
+    if type(content) is not Formula:
+        return content
+    return move_formula(content, old, new, old_sheet, new_sheet, lambda *place: place)
 
 
 class SetNames:
@@ -329,12 +466,14 @@ class InsertRows:
         sheet.ensure_size(self.at, 0)
         if self._ids is None:
             self._ids = sheet.new_row_ids(self.count)
-        _insert_rows(book, sheet, self.at, self._ids, [[None] * self.count for _ in sheet.columns])
+        _insert_rows(book, sheet, self.at, self._ids, [([None] * self.count, {}) for _ in sheet.columns])
+        self._formulas = _shift_references(book, sheet.id, 0, self.at, self.count)
         return [Change("rows", sheet.id, (self.at, None))]
 
     def undo(self, book):
         sheet = book.sheet(self.sheet_id)
         _delete_rows(book, sheet, self.at, self.count)
+        book.restore_formulas(self._formulas)
         return [Change("rows", sheet.id, (self.at, None))]
 
 
@@ -346,11 +485,13 @@ class DeleteRows:
         sheet = book.sheet(self.sheet_id)
         self._links = {link.dataset_id: link.row_state() for link in book.links if link.sheet_id == sheet.id}
         self._removed = _delete_rows(book, sheet, self.at, self.count)
+        self._formulas = _shift_references(book, sheet.id, 0, self.at, -self.count)
         return [Change("rows", sheet.id, (self.at, None))]
 
     def undo(self, book):
         sheet = book.sheet(self.sheet_id)
         _insert_rows(book, sheet, self.at, *self._removed)
+        book.restore_formulas(self._formulas)
         # 削った範囲は挿入の逆算では戻らないので、削除の前の範囲に戻す(後から作ったつながりは逆算のまま)
         for link in book.links:
             if link.sheet_id == sheet.id and link.dataset_id in self._links:
@@ -358,11 +499,14 @@ class DeleteRows:
         return [Change("rows", sheet.id, (self.at, None))]
 
 
-def _insert_rows(book, sheet, at, ids, cells):
+def _insert_rows(book, sheet, at, ids, contents):
+    """contents は列ごとの (値, 数式)。"""
     sheet.row_ids[at:at] = ids
     for index, column in enumerate(sheet.columns):
         # 削除のあとに増えた列には、戻す値が無い
-        column.cells[at:at] = cells[index] if index < len(cells) else [None] * len(ids)
+        cells, formulas = contents[index] if index < len(contents) else ([None] * len(ids), {})
+        column.cells[at:at] = cells
+        column.formulas.update(formulas)
     for link in book.links:
         if link.sheet_id == sheet.id:
             link.rows_inserted(at, len(ids))
@@ -372,14 +516,50 @@ def _delete_rows(book, sheet, at, count):
     end = at + count
     ids = sheet.row_ids[at:end]
     del sheet.row_ids[at:end]
-    cells = []
+    contents = []
     for column in sheet.columns:
-        cells.append(column.cells[at:end])
+        formulas = {row_id: column.formulas.pop(row_id) for row_id in ids if row_id in column.formulas}
+        contents.append((column.cells[at:end], formulas))
         del column.cells[at:end]
     for link in book.links:
         if link.sheet_id == sheet.id:
             link.rows_deleted(at, count)
-    return ids, cells
+    return ids, contents
+
+
+def _spliced(span, at, count):
+    """at に count 個を入れた(負なら at から消した)あとの範囲。全部消えたなら None。"""
+    first, last = span
+    if count > 0:
+        return (first + count if first >= at else first), (last + count if last >= at else last)
+    end = at - count
+    if at <= first and last < end:
+        return None
+    first = first + count if first >= end else min(first, at)
+    last = last + count if last >= end else at - 1 if last >= at else last
+    return first, last
+
+
+def _shift_references(book, sheet_id, axis, at, count):
+    """行(axis 0)か列(axis 1)を増減したあとに、数式の参照を合わせる。"""
+    def move(target, rows, cols):
+        if target != sheet_id:
+            return target, rows, cols
+        spans = [rows, cols]
+        if spans[axis] is not None:
+            spans[axis] = _spliced(spans[axis], at, count)
+            if spans[axis] is None:
+                return None
+        return target, *spans
+
+    def place(_sheet_id, row, col):
+        """今の番地にあるセルの、増減の前の番地。"""
+        here = [row, col]
+        if here[axis] >= at:
+            here[axis] -= count  # 入れたばかりの行・列に数式は無い
+        return tuple(here)
+
+    return book.move_references(sheet_id, move, place)
 
 
 class InsertColumns:
@@ -393,11 +573,13 @@ class InsertColumns:
         if self._columns is None:
             self._columns = [sheet.new_column() for _ in range(self.count)]
         sheet.columns[self.at:self.at] = self._columns
+        self._formulas = _shift_references(book, sheet.id, 1, self.at, self.count)
         return [Change("columns", sheet.id, None, (self.at, None))]
 
     def undo(self, book):
         sheet = book.sheet(self.sheet_id)
         del sheet.columns[self.at:self.at + self.count]
+        book.restore_formulas(self._formulas)
         return [Change("columns", sheet.id, None, (self.at, None))]
 
 
@@ -409,6 +591,7 @@ class DeleteColumns:
         sheet = book.sheet(self.sheet_id)
         self._removed = sheet.columns[self.at:self.at + self.count]
         del sheet.columns[self.at:self.at + self.count]
+        self._formulas = _shift_references(book, sheet.id, 1, self.at, -self.count)
         return [Change("columns", sheet.id, None, (self.at, None))]
 
     def undo(self, book):
@@ -416,6 +599,7 @@ class DeleteColumns:
         for column in self._removed:  # 削除のあとに行が増えていれば、その分を足す
             column.cells.extend([None] * (len(sheet.row_ids) - len(column.cells)))
         sheet.columns[self.at:self.at] = self._removed
+        book.restore_formulas(self._formulas)
         return [Change("columns", sheet.id, None, (self.at, None))]
 
 
@@ -429,10 +613,35 @@ class MoveColumns:
         sheet = book.sheet(self.sheet_id)
         sheet.ensure_size(0, max(self.at + self.count, self.target))
         self._to = self.target - self.count if self.target > self.at else self.target
-        return self._move(sheet, self.at, self._to)
+        before = list(sheet.columns)
+        changes = self._move(sheet, self.at, self._to)
+        self._formulas = self._move_references(book, sheet, before)
+        return changes
 
     def undo(self, book):
-        return self._move(book.sheet(self.sheet_id), self._to, self.at)
+        changes = self._move(book.sheet(self.sheet_id), self._to, self.at)
+        book.restore_formulas(self._formulas)
+        return changes
+
+    def _move_references(self, book, sheet, before):
+        """参照は、動かした列に付いていく。範囲は、動かした列を抜いて新しい所に入れたのと同じに扱う。"""
+        now = {id(column): i for i, column in enumerate(sheet.columns)}
+        new_place = [now[id(column)] for column in before]
+        old_place = {new: old for old, new in enumerate(new_place)}
+
+        def move(target, rows, cols):
+            if target != sheet.id or cols is None:
+                return target, rows, cols
+            c0, c1 = cols
+            if c0 >= len(before):
+                return target, rows, cols
+            places = sorted(new_place[c] for c in range(c0, min(c1 + 1, len(before))))
+            if places[-1] - places[0] == len(places) - 1 and c1 < len(before):
+                return target, rows, (places[0], places[-1])
+            rest = _spliced(cols, self.at, -self.count)
+            return target, rows, cols if rest is None else _spliced(rest, self._to, self.count)
+
+        return book.move_references(sheet.id, move, lambda _sheet, row, col: (row, old_place.get(col, col)))
 
     def _move(self, sheet, start, to):
         moved = sheet.columns[start:start + self.count]

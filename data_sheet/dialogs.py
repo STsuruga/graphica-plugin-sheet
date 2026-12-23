@@ -210,7 +210,7 @@ class LinksDialog(QDialog):
 class ExportDialog(QDialog):
     ALL, SHEET, SELECTION = "all", "sheet", "selection"
 
-    def __init__(self, sheet_name, selection_text, sheet_count, has_names, parent=None):
+    def __init__(self, sheet_name, selection_text, sheet_count, has_names, has_formulas=False, parent=None):
         super().__init__(parent)
         self.setWindowTitle("エクスポート")
         layout = QVBoxLayout(self)
@@ -230,6 +230,10 @@ class ExportDialog(QDialog):
         self.names_check = QCheckBox("列名を1行目に入れる")
         self.names_check.setChecked(has_names)
         layout.addWidget(self.names_check)
+        self.formulas_check = QCheckBox("xlsx には数式も入れる(csv と txt は値だけ)")
+        self.formulas_check.setChecked(has_formulas)
+        self.formulas_check.setVisible(has_formulas)
+        layout.addWidget(self.formulas_check)
         layout.addWidget(_buttons(self, "保存先を選ぶ..."))
 
     def scope(self):

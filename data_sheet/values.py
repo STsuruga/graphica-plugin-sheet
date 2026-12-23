@@ -1,4 +1,4 @@
-"""セルの値。None(空)・数値・文字列・真偽値・日時のどれか。型は列ではなくセルごとに持つ。"""
+"""セルの値。None(空)・数値・文字列・真偽値・日時・数式のエラーのどれか。型は列ではなくセルごとに持つ。"""
 import datetime as dt
 import math
 import re
@@ -12,6 +12,14 @@ _DATE = re.compile(
     r"(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6})\d*)?)?)?",
     re.ASCII,
 )
+
+
+class CellError(str):
+    """数式の結果のエラー(#DIV/0! など)。文字の一種なので、グラフでは欠損になる。"""
+    __slots__ = ()
+
+
+ERRORS = frozenset(("#DIV/0!", "#VALUE!", "#REF!", "#NUM!", "#NAME?", "#N/A", "#NULL!", "#CIRC!"))
 
 
 def is_number(value):
@@ -47,6 +55,8 @@ def parse_text(text):
         return True
     if upper == "FALSE":
         return False
+    if upper in ERRORS:
+        return CellError(upper)
     return text
 
 
@@ -100,7 +110,7 @@ def display_text(value):
 def edit_text(value):
     """編集を始めたときの文字。そのまま確定したら同じ値に戻る形にする。"""
     text = full_text(value)
-    if isinstance(value, str) and parse_text(value) != value:
+    if isinstance(value, str) and (parse_text(value) != value or value[:1] in ("=", "＝")):
         return "'" + value
     return text
 

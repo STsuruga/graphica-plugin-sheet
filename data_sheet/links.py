@@ -423,9 +423,8 @@ class LinkManager:
                 edits.update({position[label]: v for label, v, differs in zip(kept, values, changed) if differs})
             if edits:
                 first, last = min(edits), max(edits)
-                cells = sheet.columns[col].cells
                 commands.append(SetCells(sheet.id, first, col,
-                                         [[edits.get(row, cells[row])] for row in range(first, last + 1)]))
+                                         [[edits[row] if row in edits else sheet.content(row, col)] for row in range(first, last + 1)]))
         if added:
             end = max((position[label] for label in index if label in position), default=link.first_row - 1) + 1
             below = [sheet.cell(row, col) for col in linked for row in range(end, end + len(added))]

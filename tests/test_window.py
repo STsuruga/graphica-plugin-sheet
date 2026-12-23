@@ -552,7 +552,7 @@ def test_open_files_and_export(make, monkeypatch, no_boxes, tmp_path):
     assert save(".csv")[0].rows == TABLE
     assert [t.name for t in save(".xlsx", "all")] == ["one", "two"]
     w.grid.select_range(0, 1, 1, 1)
-    monkeypatch.setattr(w, "_confirm_overwrite", lambda path: True)
+    monkeypatch.setattr(w, "_confirm_overwrite", lambda path, *_a: True)
     assert save(".csv", "selection")[0].rows == [[10], [11]]
 
 

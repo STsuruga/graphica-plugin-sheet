@@ -17,7 +17,8 @@ from PySide6.QtWidgets import (
 
 from . import ranges
 from .address import column_letters
-from .values import display_text, edit_text, is_number
+from .formula_edit import FormulaInput
+from .values import CellError, display_text, edit_text, is_number
 
 MIN_ROWS, MIN_COLUMNS = 100, 26
 SPARE_ROWS, SPARE_COLUMNS = 50, 5
@@ -38,6 +39,7 @@ class SheetModel(QAbstractTableModel):
         super().__init__(parent)
         self.sheet = sheet
         self.edit_cell = lambda row, col, text: None
+        self.formula_text = lambda row, col: None  # 数式のセルなら「=…」
         self._rows, self._cols = self._wanted_size()
 
     def _wanted_size(self):
@@ -54,13 +56,17 @@ class SheetModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.DisplayRole:
             return display_text(self.sheet.cell(index.row(), index.column()))
         if role == Qt.ItemDataRole.EditRole:
-            return edit_text(self.sheet.cell(index.row(), index.column()))
+            return self.content_text(index.row(), index.column())
         if role == Qt.ItemDataRole.TextAlignmentRole:
             value = self.sheet.cell(index.row(), index.column())
             side = Qt.AlignmentFlag.AlignRight if is_number(value) or isinstance(value, dt.datetime) \
-                else Qt.AlignmentFlag.AlignHCenter if isinstance(value, bool) else Qt.AlignmentFlag.AlignLeft
+                else Qt.AlignmentFlag.AlignHCenter if isinstance(value, (bool, CellError)) else Qt.AlignmentFlag.AlignLeft
             return side | Qt.AlignmentFlag.AlignVCenter
         return None
+
+    def content_text(self, row, col):
+        """編集するときの文字。"""
+        return self.formula_text(row, col) or edit_text(self.sheet.cell(row, col))
 
     def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
         if role != Qt.ItemDataRole.EditRole:
@@ -268,9 +274,28 @@ class CellDelegate(QStyledItemDelegate):
     """確定のしかたを Excel に合わせる。打ち始めた編集では矢印キーで確定して移り、F2 の編集では文字の中を動く。"""
 
     def createEditor(self, parent, option, index):
-        editor = QLineEdit(parent)
+        view = self.parent()
+        editor = FormulaInput(view, parent)
         editor.setFrame(False)
+        editor.textChanged.connect(view.cellTyping)
+        editor.textChanged.connect(lambda _text: self._fit(editor, index))
         return editor
+
+    def updateEditorGeometry(self, editor, option, index):
+        super().updateEditorGeometry(editor, option, index)
+        self._fit(editor, index)
+
+    def _fit(self, editor, index):
+        """長い数式が見えるよう、欄を右へ広げる。"""
+        cell = self.parent().visualRect(index)
+        wanted = editor.fontMetrics().horizontalAdvance(editor.text()) + 32
+        room = self.parent().viewport().width() - cell.left()
+        editor.resize(max(cell.width(), min(wanted, room)), editor.height())
+
+    def destroyEditor(self, editor, index):
+        editor.finish()
+        editor.discard_hints()
+        super().destroyEditor(editor, index)
 
     def setEditorData(self, editor, index):
         editor.setText(index.data(Qt.ItemDataRole.EditRole))
@@ -282,15 +307,24 @@ class CellDelegate(QStyledItemDelegate):
     def eventFilter(self, editor, event):
         if event.type() == QEvent.Type.KeyPress:
             view, key = self.parent(), event.key()
+            if editor.take_key(event):
+                return True
             shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             step = None
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                 step = (-1 if shift else 1, 0)
             elif key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
                 step = (0, -1 if key == Qt.Key.Key_Backtab or shift else 1)
+            elif key in _ARROWS and editor.is_formula():
+                if view.point_by_key(*_ARROWS[key], shift):
+                    return True
             elif key in _ARROWS and view.typing and not event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier:
                 step = _ARROWS[key]
             if step is not None:
+                problem = view.check_text(editor.text())
+                if problem:
+                    editor.show_problem(problem)
+                    return True
                 self.commitData.emit(editor)
                 self.closeEditor.emit(editor, QAbstractItemDelegate.EndEditHint.NoHint)
                 view.move_active(*step)
@@ -307,6 +341,8 @@ class GridView(QTableView):
     clearRequested = Signal()
     fillRequested = Signal(object, object, bool)   # 元の範囲, 埋める範囲((r0, c0, r1, c1)), Ctrl を押しているか
     fillDownRequested = Signal()                   # つまみのダブルクリック
+    formulaInputChanged = Signal()                 # 数式の欄に入ったか、出た
+    cellTyping = Signal(str)                       # セルの中で打っている文字
 
     _HANDLE = 7       # 右下のつまみの大きさ(px)
     _HANDLE_GRAB = 6  # つまみの中心から、つかめる距離(px)
@@ -314,6 +350,10 @@ class GridView(QTableView):
     def __init__(self, model, parent=None):
         super().__init__(parent)
         self.fill_preview = lambda source, target, ctrl: ""
+        self.check_text = lambda text: None  # 読めない数式なら、その理由
+        self._formula_input = None  # 今、数式を打っている欄
+        self._point = None          # 番地を入れるために押したセルと、広げた先
+        self._pointing = False      # そのためにドラッグしている間
         self._fill = None        # つまみをドラッグしている間の、元の範囲
         self._fill_target = None
         self._fill_shown, self._fill_text = None, ""
@@ -443,10 +483,68 @@ class GridView(QTableView):
             square = QRect(handle.x() - half, handle.y() - half, self._HANDLE, self._HANDLE)
             painter.fillRect(square.adjusted(-1, -1, 1, 1), QColor(ui.theme_color("surface")))
             painter.fillRect(square, accent)
+        if self._formula_input is not None:
+            self._paint_references(painter)
         if self._fill_target is not None:
             painter.setPen(QPen(accent, 2, Qt.PenStyle.DashLine))
             painter.drawRect(self._rect_on_screen(self._fill_target).adjusted(0, 0, -1, -1))
         painter.end()
+
+    # 数式を打っている間、表を押して番地を入れる
+
+    def set_formula_input(self, field, leaving=None):
+        """数式の欄に入った(field)か、出た(leaving)。番地を入れられる間は、表を押しても欄から抜けないようにする。"""
+        if field is None and leaving is not self._formula_input:
+            return
+        changed, self._formula_input = field is not self._formula_input, field
+        if changed:
+            self.formulaInputChanged.emit()
+        if field is None:
+            self._point, self._pointing = None, False
+        pointing = field is not None and field.can_point()
+        if not pointing:
+            self._point = None
+        policy = Qt.FocusPolicy.NoFocus if pointing else Qt.FocusPolicy.StrongFocus
+        self.setFocusPolicy(policy)
+        self.viewport().setFocusPolicy(policy)
+        self.viewport().update()
+
+    def is_typing_formula(self):
+        return self._formula_input is not None
+
+    def _point_to(self, start, end):
+        self._point = (start, end)
+        (r0, c0), (r1, c1) = start, end
+        self._formula_input.point((min(r0, r1), min(c0, c1), max(r0, r1), max(c0, c1)))
+        self._point = (start, end)
+
+    def point_by_key(self, d_row, d_col, extending):
+        """矢印キーで番地を選ぶ。番地を入れられる所でなければ False(欄の中のカーソルが動く)。"""
+        if self._formula_input is None or not self._formula_input.can_point():
+            return False
+        start, end = self._point or (self.active(), self.active())
+        end = (max(end[0] + d_row, 0), max(end[1] + d_col, 0))
+        self.model().grow_to(end[0] + 1, end[1] + 1)
+        self._point_to(start if extending else end, end)
+        self.scrollTo(self.model().index(*end))
+        return True
+
+    def _pointed_cell(self, event):
+        index = self.indexAt(event.position().toPoint())
+        return (index.row(), index.column()) if index.isValid() else None
+
+    def _paint_references(self, painter):
+        model = self.model()
+        for rows, cols, name in dict.fromkeys(found[2:] for found in self._formula_input.references()):
+            (r0, r1), (c0, c1) = rows or (0, model.rowCount() - 1), cols or (0, model.columnCount() - 1)
+            if r0 >= model.rowCount() or c0 >= model.columnCount():
+                continue
+            rect = self._rect_on_screen((r0, c0, min(r1, model.rowCount() - 1), min(c1, model.columnCount() - 1)))
+            color = QColor(name)
+            painter.setPen(QPen(color, 2))
+            painter.drawRect(rect.adjusted(0, 0, -1, -1))
+            color.setAlpha(28)
+            painter.fillRect(rect, color)
 
     def _rect_on_screen(self, rect):
         r0, c0, r1, c1 = rect
@@ -632,9 +730,18 @@ class GridView(QTableView):
             self._end_fill()
             self.fillDownRequested.emit()
             return
+        if self._formula_input is not None and self._formula_input.can_point():
+            return
         super().mouseDoubleClickEvent(event)
 
     def mousePressEvent(self, event):
+        if self._formula_input is not None and self._formula_input.can_point():
+            cell = self._pointed_cell(event)
+            if event.button() == Qt.MouseButton.LeftButton and cell is not None:
+                self._pointing = True
+                shift = event.modifiers() == Qt.KeyboardModifier.ShiftModifier and self._point is not None
+                self._point_to(self._point[0] if shift else cell, cell)
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._on_fill_handle(event.position().toPoint()):
             self._fill = self.rects()[0]
             self._fill_timer.start()
@@ -651,6 +758,11 @@ class GridView(QTableView):
 
     def mouseMoveEvent(self, event):
         position = event.position().toPoint()
+        if self._pointing:
+            cell = self._pointed_cell(event)
+            if cell is not None and self._point is not None and cell != self._point[1]:
+                self._point_to(self._point[0], cell)
+            return
         if self._fill is not None:
             self._drag_fill(position, bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier))
             return
@@ -667,6 +779,9 @@ class GridView(QTableView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self._pointing:
+            self._pointing = False
+            return
         if self._fill is not None:
             source, target = self._end_fill()
             if target is not None:

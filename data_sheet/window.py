@@ -10,16 +10,18 @@ from PySide6.QtWidgets import (
     QTabBar, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import fileio, frames, links, ranges, storage
+from . import exchange, fileio, frames, links, ranges, storage
 from .address import cell_label, column_letters, range_label
 from .buttons import IconButton, mix
 from .dialogs import DatasetsDialog, ExportDialog, LinksDialog, PlotDialog, SeriesDialog, TextOptionsDialog
+from .formula import Formula, FormulaSyntaxError, looks_like_formula
+from .formula_edit import FormulaBar
 from .grid import DEFAULT_COLUMN_WIDTH, GridView, SheetModel
 from .taskbar import show_in_taskbar
 from .values import display_text, from_foreign, parse_text
 from .workbook import (
-    AddSheet, DeleteColumns, DeleteRows, Group, InsertColumns, InsertRows, MoveColumns, MoveSheet, RemoveSheet,
-    RenameSheet, SetCells, SetNames,
+    AddSheet, DeleteColumns, DeleteRows, Group, InsertColumns, InsertRows, MoveCells, MoveColumns, MoveSheet,
+    RemoveSheet, RenameSheet, SetCells, SetNames,
 )
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,14 @@ logger = logging.getLogger(__name__)
 WINDOW_TITLE = "データシート"
 _READ_FILTER = "表のファイル (*.csv *.txt *.tsv *.dat *.xlsx *.xlsm *.xls);;すべてのファイル (*)"
 _STATISTICS_DELAY_MS = 60
+
+
+class _FormulaText(str):
+    """貼り付けた文字のうち、数式として読むもの。"""
+
+
+def _keep_formula(text):
+    return _FormulaText(text.strip()) if looks_like_formula(text.strip()) else parse_text(text)
 
 
 class HeaderBar(QWidget):
@@ -98,11 +108,17 @@ class SheetWindow(QWidget):
 
         self.model = SheetModel(self.book.active, self)
         self.model.edit_cell = self._edit_cell
+        self.model.formula_text = self._formula_text
         self.grid = GridView(self.model, self)
         self.grid.clearRequested.connect(self.clear_cells)
         self.grid.fillRequested.connect(self.fill_drag)
         self.grid.fillDownRequested.connect(self.fill_to_neighbor)
         self.grid.fill_preview = self._fill_preview
+        self.formula_bar = FormulaBar(self.grid, self)
+        self.formula_bar.committed.connect(self._bar_committed)
+        self.formula_bar.check = self.grid.check_text = self._formula_problem
+        self.grid.cellTyping.connect(self.formula_bar.show_typing)
+        self.grid.itemDelegate().closeEditor.connect(lambda *_args: self._show_content())
         self._last_fill = None  # 直前のドラッグ (元の範囲, 埋めた範囲, 連続データにしたか, シート, revision)
         self.fill_button = IconButton("", "copy", self.switch_fill, parent=self.grid.viewport())
         self.fill_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # 押した後も、表のキー操作を続けられるようにする
@@ -150,6 +166,7 @@ class SheetWindow(QWidget):
         layout.addWidget(self.header_bar)
         for bar in (self.locked_bar, self.conflict_bar, self.stale_bar):
             layout.addWidget(bar)
+        layout.addWidget(self.formula_bar)
         layout.addWidget(self.grid, 1)
         bottom = QHBoxLayout()
         bottom.setContentsMargins(4, 0, 10, 4)
@@ -197,6 +214,7 @@ class SheetWindow(QWidget):
                 ("copy", "コピー", self.copy, std.Copy),
                 ("copy_names", "列名付きでコピー", lambda: self.copy(names=True), "Ctrl+Shift+C"),
                 ("paste", "貼り付け", self.paste, std.Paste),
+                ("paste_values", "値だけ貼り付け", lambda: self.paste(values_only=True), "Ctrl+Shift+V"),
                 ("clear", "クリア", self.clear_cells, None),
                 None,
                 ("fill_down", "下方向へコピー", lambda: self.fill(down=True), "Ctrl+D"),
@@ -265,7 +283,7 @@ class SheetWindow(QWidget):
         menu.deleteLater()
 
     def _cell_menu(self, position):
-        self._popup(("plot", None, "cut", "copy", "copy_names", "paste", "clear", None, "fill_down", "series", None,
+        self._popup(("plot", None, "cut", "copy", "copy_names", "paste", "paste_values", "clear", None, "fill_down", "series", None,
                      "rows_above", "rows_below", "columns_left", "columns_right", None, "delete_rows", "delete_columns",
                      None, "row_to_names"), self.grid.viewport().mapToGlobal(position))
 
@@ -275,7 +293,8 @@ class SheetWindow(QWidget):
         if section >= 0 and self.grid.whole_column_block(section) is None:
             self.grid.select_columns(section, 1)
         self._popup(("plot", None, "rename_column", None, "columns_left", "columns_right", "delete_columns", None,
-                     "column_left", "column_right", None, "cut", "copy", "copy_names", "paste", "clear"),
+                     "column_left", "column_right", None, "cut", "copy", "copy_names", "paste", "paste_values",
+                     "clear"),
                     header.viewport().mapToGlobal(position))
 
     def _row_menu(self, position):
@@ -285,7 +304,7 @@ class SheetWindow(QWidget):
         if section >= 0 and not (chosen and self.grid.is_whole_rows()):
             self.grid.select_range(section, 0, section, self.model.columnCount() - 1)
         self._popup(("rows_above", "rows_below", "delete_rows", None, "row_to_names", None, "cut", "copy", "paste",
-                     "clear"), header.viewport().mapToGlobal(position))
+                     "paste_values", "clear"), header.viewport().mapToGlobal(position))
 
     # ブックと本体
 
@@ -300,6 +319,7 @@ class SheetWindow(QWidget):
         except storage.StorageError as e:
             book, self.locked, message = storage.from_data(None), True, str(e)
         self.locked_bar.set_text(message)
+        self.formula_bar.input.setReadOnly(self.locked)
         self.book = book
         self._stored_revision = book.revision
         self._view_states.clear()
@@ -481,6 +501,7 @@ class SheetWindow(QWidget):
 
     def _selection_changed(self, *_args):
         self.fill_button.hide()
+        self._show_content()
         self._statistics_timer.start()
 
     def _update_history_actions(self):
@@ -553,9 +574,41 @@ class SheetWindow(QWidget):
     # 編集
 
     def _edit_cell(self, row, col, text):
-        value = parse_text(text)
-        if value != self.sheet.cell(row, col) or type(value) is not type(self.sheet.cell(row, col)):
+        try:
+            value = self._content(text, row, col)
+        except FormulaSyntaxError as e:  # 打っている途中で別の所を押したときなど
+            value = text
+            self._notify(f"数式として読めないので、文字として入れました。{e}")
+        old = self.sheet.content(row, col)
+        if value != old or type(value) is not type(old):
             self.run(SetCells(self.sheet.id, row, col, [[value]], "セルの入力"))
+
+    def _content(self, text, row, col):
+        """(row, col) に打った文字の中身(Formula か値)。"""
+        return self.book.read_formula(text, row, col) or parse_text(text)
+
+    def _formula_problem(self, text):
+        try:
+            self.book.read_formula(text, 0, 0)
+        except FormulaSyntaxError as e:
+            return str(e)
+        return None
+
+    def _formula_text(self, row, col):
+        formula = self.sheet.formula(row, col)
+        return None if formula is None else self.book.text_of(formula, row, col)
+
+    def _show_content(self):
+        self.formula_bar.show_text(self.model.content_text(*self.grid.active()))
+
+    def _bar_committed(self, text, d_row, d_col):
+        if d_row or d_col or text is None:
+            self.grid.setFocus()
+        if text is not None:
+            self._edit_cell(*self.grid.active(), text)
+        if d_row or d_col:
+            self.grid.move_active(d_row, d_col)
+        self._show_content()
 
     def clear_cells(self):
         sheet, commands = self.sheet, []
@@ -576,34 +629,60 @@ class SheetWindow(QWidget):
             r1 = max(sheet.used_rows(cols), 1) - 1
         if self.grid.is_whole_rows():
             cols = list(range(max(sheet.used_columns(), 1)))
-        block = [[sheet.cell(r, c) for c in cols] for r in range(r0, r1 + 1)]
+        values = [[sheet.cell(r, c) for c in cols] for r in range(r0, r1 + 1)]
+        contents = [[sheet.content(r, c) for c in cols] for r in range(r0, r1 + 1)]
         if names:
-            block.insert(0, [sheet.column_name(c) or f"{column_letters(c)}列" for c in cols])
-        text = ranges.block_to_text(block)
-        self._clip = {"text": text, "block": block, "cut": (sheet.id, r0, r1, cols) if cut else None}
+            head = [sheet.column_name(c) or f"{column_letters(c)}列" for c in cols]
+            values.insert(0, head)
+            contents.insert(0, head)
+        text = ranges.block_to_text(values)
+        self._clip = {"text": text, "values": values, "contents": contents,
+                      "cut": (sheet.id, r0, r1, list(cols)) if cut else None, "revision": self.book.revision}
         QApplication.clipboard().setText(text)
 
-    def paste(self):
+    def paste(self, values_only=False):
         text = QApplication.clipboard().text()
         clip = self._clip
         if clip is not None and clip["text"].replace("\r\n", "\n") == text.replace("\r\n", "\n"):
-            block, cut = clip["block"], clip["cut"]
+            block, cut = clip["values" if values_only else "contents"], clip["cut"]
+            if clip["revision"] != self.book.revision:
+                cut = None  # 切り取ったあとに編集していたら、元のセルは消さない(Excel と同じ)
         else:
-            block, cut = ranges.text_to_block(text), None
+            block, cut = ranges.text_to_block(text, parse_text if values_only else _keep_formula), None
         if block is None:
             return
         rects = self.grid.rects()
         r0, c0, r1, c1 = rects[0] if len(rects) == 1 else (*self.grid.active(), *self.grid.active())
+        block = self._read_pasted(block, r0, c0)
         if cut is None and not self.grid.is_whole_columns() and not self.grid.is_whole_rows():
             block = ranges.tile(block, r1 - r0 + 1, c1 - c0 + 1)
-        commands = []
         if cut is not None and self.book.sheet(cut[0]) is not None:
-            sheet_id, first, last, cols = cut
-            commands = [SetCells(sheet_id, first, col, [[None]] * (last - first + 1)) for col in cols]
             self._clip["cut"] = None  # 切り取りを貼り付けるのは1回だけ
-        commands.append(SetCells(self.sheet.id, r0, c0, block))
-        self.run(Group(commands, "切り取って貼り付け" if cut else "貼り付け"))
+            command = MoveCells(cut, (self.sheet.id, r0, c0))
+            if values_only:
+                command = Group([command, SetCells(self.sheet.id, r0, c0, block)], command.text)
+            self.run(command)
+        else:
+            self.run(SetCells(self.sheet.id, r0, c0, block, "貼り付け"))
         self.grid.select_range(r0, c0, r0 + len(block) - 1, c0 + len(block[0]) - 1)
+
+    def _read_pasted(self, block, r0, c0):
+        """ほかから貼り付けた「=…」を、貼り付け先のセルの数式として読む。読めないものは文字のまま入れる。"""
+        read = {}
+
+        def content(value, row, col):
+            if type(value) is not _FormulaText:
+                return value
+            try:
+                return self.book.read_formula(value, row, col)
+            except FormulaSyntaxError:
+                read.setdefault("bad", str(value))
+                return str(value)
+
+        made = [[content(v, r0 + i, c0 + j) for j, v in enumerate(row)] for i, row in enumerate(block)]
+        if read:
+            self._notify(f"数式として読めない所は、文字として入れました: {read['bad']}")
+        return made
 
     def fill(self, down):
         """選んだ範囲の先頭の行(列)を残りにコピーする。1行(列)だけなら、1つ上(左)からコピーする。"""
@@ -618,12 +697,12 @@ class SheetWindow(QWidget):
             if source < 0:
                 return
             first = source + 1
-            commands = [SetCells(self.sheet.id, first, c, [[self.sheet.cell(source, c)]] * (r1 - first + 1)) for c in cols]
+            commands = [SetCells(self.sheet.id, first, c, [[self.sheet.content(source, c)]] * (r1 - first + 1)) for c in cols]
         else:
             source = cols[0] if len(cols) > 1 else cols[0] - 1
             if source < 0:
                 return
-            values = [[self.sheet.cell(r, source)] for r in range(r0, r1 + 1)]
+            values = [[self.sheet.content(r, source)] for r in range(r0, r1 + 1)]
             commands = [SetCells(self.sheet.id, r0, c, values) for c in (cols[1:] or cols)]
         self.run(Group(commands, "下方向へコピー" if down else "右方向へコピー"))
 
@@ -633,8 +712,8 @@ class SheetWindow(QWidget):
         t0, d0, t1, d1 = target
         sheet, vertical = self.sheet, (c0, c1) == (d0, d1)
         backward = t0 < r0 or d0 < c0
-        lines = [[sheet.cell(r, c) for r in range(r0, r1 + 1)] for c in range(c0, c1 + 1)] if vertical else \
-            [[sheet.cell(r, c) for c in range(c0, c1 + 1)] for r in range(r0, r1 + 1)]
+        lines = [[sheet.content(r, c) for r in range(r0, r1 + 1)] for c in range(c0, c1 + 1)] if vertical else \
+            [[sheet.content(r, c) for c in range(c0, c1 + 1)] for r in range(r0, r1 + 1)]
         count = t1 - t0 + 1 if vertical else d1 - d0 + 1
         made = []
         for values in lines:
@@ -649,13 +728,17 @@ class SheetWindow(QWidget):
 
     def _fill_is_series(self, source):
         r0, c0, r1, c1 = source
-        return any(ranges.continues([self.sheet.cell(r, c) for r in range(r0, r1 + 1)]) for c in range(c0, c1 + 1))
+        return any(ranges.continues([self.sheet.content(r, c) for r in range(r0, r1 + 1)]) for c in range(c0, c1 + 1))
 
     def _fill_preview(self, source, target, ctrl):
         """ドラッグ中に出す、端のセルに入る値。"""
         r0, c0, _r1, _c1 = source
         block = self._extended(source, target, self._drag_mode(source, ctrl))
-        return display_text(block[0][0] if target[0] < r0 or target[1] < c0 else block[-1][-1])
+        first = target[0] < r0 or target[1] < c0
+        value = block[0][0] if first else block[-1][-1]
+        if type(value) is Formula:
+            return self.book.text_of(value, *(target[:2] if first else target[2:]))
+        return display_text(value)
 
     def fill_drag(self, source, target, ctrl=False):
         self._run_fill(source, target, self._drag_mode(source, ctrl))
@@ -873,13 +956,7 @@ class SheetWindow(QWidget):
                 QMessageBox.warning(self, WINDOW_TITLE, f"{os.path.basename(path)}\n{e}")
                 continue
             tables.extend(read)
-            formulas, empty = sum(t.formulas for t in read), sum(t.formulas_without_value for t in read)
-            if formulas:
-                note = f"{os.path.basename(path)}: 数式 {formulas} 個は、計算結果の値で読み込みました。"
-                if empty:
-                    note += f"計算結果の入っていない {empty} 個は空です(Excel で開いて保存すると入ります)。"
-                notes.append(note)
-        self._add_tables(tables)
+        self._add_tables(tables, notes)
         if notes:
             QMessageBox.information(self, WINDOW_TITLE, "\n".join(notes))
 
@@ -901,8 +978,11 @@ class SheetWindow(QWidget):
         if dialog.exec() == TextOptionsDialog.DialogCode.Accepted:
             self._add_tables([dialog.table_data])
 
-    def _add_tables(self, tables):
-        """1つの表を1枚のシートにして足す。まだ何も書いていない最初のシートは置き換える。"""
+    def _add_tables(self, tables, notes=None):
+        """1つの表を1枚のシートにして足す。まだ何も書いていない最初のシートは置き換える。
+
+        数式について利用者に知らせることは notes に足す。
+        """
         if not tables:
             return []
         blank = self.sheet if self.book.is_blank() else None
@@ -914,10 +994,18 @@ class SheetWindow(QWidget):
             while sheet.name.lower() in taken:
                 sheet.name, number = f"{base[:26]} ({number})", number + 1
             sheets.append(sheet)
+        attached, kept = exchange.attach_formulas(self.book, tables, sheets)
         commands = [AddSheet(sheet) for sheet in sheets]
         if blank is not None:
             commands.append(RemoveSheet(blank.id))
-        self.run(Group(commands, "ファイルを開く"))
+        self._busy(self.run, Group(commands, "ファイルを開く"))
+        different = exchange.different_results(attached) if notes is not None else []
+        if kept:
+            notes.append(f"数式 {kept} 個は、ここでは計算できない書き方や関数なので、計算結果の値で読み込みました。")
+        if different:
+            sheet, row, col = different[0]
+            notes.append(f"数式 {len(different)} 個は、ファイルに入っていた計算結果と値が違います"
+                         f"(最初は {sheet.name} の {cell_label(row, col)})。")
         self.book.active_id = sheets[0].id
         self._show_active_sheet()
         return sheets
@@ -964,7 +1052,8 @@ class SheetWindow(QWidget):
             if r1 >= r0 and cols:
                 selection = (r0, r1, cols)
         dialog = ExportDialog(sheet.name, self._selection_text() if selection else None, len(self.book.sheets),
-                              any(c.name for s in self.book.sheets for c in s.columns), self)
+                              any(c.name for s in self.book.sheets for c in s.columns),
+                              any(s.has_formulas() for s in self.book.sheets), self)
         if dialog.exec() != ExportDialog.DialogCode.Accepted:
             return
         scope = dialog.scope()
@@ -979,37 +1068,35 @@ class SheetWindow(QWidget):
         allowed = (".xlsx",) if scope == ExportDialog.ALL else (".csv", ".xlsx", ".txt", ".tsv")
         if extension not in allowed:
             path += chosen[chosen.rindex("*") + 1:-1]
-        if os.path.exists(path) and not self._confirm_overwrite(path):
+        with_formulas = dialog.formulas_check.isChecked() and path.lower().endswith(".xlsx")
+        if os.path.exists(path) and not self._confirm_overwrite(path, with_formulas):
             return
         self._last_folder = os.path.dirname(path)
         try:
-            self._busy(self._write, path, scope, selection, dialog.names_check.isChecked())
+            self._busy(self._write, path, scope, selection, dialog.names_check.isChecked(), with_formulas)
         except fileio.FileError as e:
             QMessageBox.warning(self, WINDOW_TITLE, str(e))
             return
         self._notify(f"{os.path.basename(path)} をエクスポートしました。")
 
-    def _confirm_overwrite(self, path):
+    def _confirm_overwrite(self, path, with_formulas=False):
         text = f"{os.path.basename(path)} はもうあります。置き換えますか?"
         if path.lower().endswith(".xlsx"):
-            text += "\n元のファイルにある数式・書式・グラフ・図形は失われ、値だけになります。"
+            text += "\n元のファイルにある書式・グラフ・図形は失われます。" if with_formulas else \
+                "\n元のファイルにある数式・書式・グラフ・図形は失われ、値だけになります。"
         return QMessageBox.question(self, WINDOW_TITLE, text) == QMessageBox.StandardButton.Yes
 
-    def _write(self, path, scope, selection, with_names):
-        def table(sheet, rows=None, cols=None):
-            r0, r1 = rows or (0, sheet.used_rows() - 1)
-            cols = list(range(sheet.used_columns())) if cols is None else cols
-            names = [sheet.column_name(c) for c in cols] if with_names else None
-            if names is not None and not any(names):
-                names = None
-            return sheet.name, [[sheet.cell(r, c) for c in cols] for r in range(r0, r1 + 1)], names
+    def _write(self, path, scope, selection, with_names, with_formulas=False):
+        def whole(sheet):
+            return sheet, (0, sheet.used_rows() - 1), list(range(sheet.used_columns()))
 
         if scope == ExportDialog.ALL:
-            tables = [table(sheet) for sheet in self.book.sheets]
+            parts = [whole(sheet) for sheet in self.book.sheets]
         elif scope == ExportDialog.SELECTION:
-            tables = [table(self.sheet, selection[:2], selection[2])]
+            parts = [(self.sheet, selection[:2], selection[2])]
         else:
-            tables = [table(self.sheet)]
+            parts = [whole(self.sheet)]
+        tables = exchange.tables_to_write(self.book, parts, with_names, with_formulas)
         if path.lower().endswith(".xlsx"):
             fileio.write_xlsx(path, tables)
         else:

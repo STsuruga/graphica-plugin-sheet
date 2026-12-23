@@ -20,10 +20,21 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
 
 ## 構成(data_sheet/)
 - Qt にも本体にも依存しない: address / values / workbook(データと履歴)/ ranges / fileio / storage
+- 数式(どれも Qt 非依存): formula(読み取り・参照の付け替え)/ functions(演算子と関数)/ recalc(依存と再計算)/
+  exchange(xlsx との受け渡し)。formula_edit は数式を打つ欄と数式バー(画面)。
 - frames(シートの範囲 → DataFrame)、links(データセットとの連動。状態は ok / conflict / dormant / broken)
 - 画面: grid(表)/ buttons / dialogs / window / taskbar(シートの窓をタスクバーに出す)
 
 ### 壊しやすい約束
+- 数式は Column.formulas(行の id → Formula)、計算した値は Column.cells。値を読む側は数式を知らなくてよい。
+  中身ごと写す側(コピー・元に戻す・グラフの値の取り込み)は content / content_block を使う。cell を使うと数式が値に変わる。
+- Formula の参照は、式のセルからの差で持つ。下へコピーした式は同じ Formula(is で比べる)で、再計算は列ごとにまとめて行う。
+- コマンドが参照を付け替えたら、undo では restore_formulas で戻す。計算し直しでは消えた参照が戻らない。
+- 循環の判定(recalc._run_tangled)は、計算の順番で結果が変わらないようにセル単位の強連結成分で決める。
+- xlsx に、引数の数の合わない式を書くと Excel がファイルごと開けない。入力の時点で断る(functions.argument_problem)。
+  範囲のまま計算する式(SUM(A1:A3*2) など)は配列数式として書く。新しい関数には _xlfn. を付ける(fileio._NEWER)。
+- 保存の FORMAT は、数式があれば 2、無ければ 1(v0.1 でも開ける)。
+- 数式を打っている間は表の focusPolicy を NoFocus にし、表を押しても欄から抜けないようにしている。
 - 行は id で追う。id が df の index になるので、途中に行を入れても本体のマスク(index ラベル)がずれない。
 - 編集は `ds.df = 新しい表; ctx.redraw()` で反映する。本体の Undo を増やさず、シートの Undo だけに入れる。
 - redraw のたびに on_datasets_changed が来る。reconcile は前に渡した写し(snapshot)と比べ、本体側の編集だけを衝突とみなす。
@@ -47,6 +58,9 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
 - 入れない: グラフ、マクロ、ピボット、スピル配列数式、外部ブック参照、図形・画像。2D グリッドは v1.0 に入れない
 
 ## 現状
+- ブランチ: `main` は v0.1(数式なし)、`feat/formulas` は v0.2。v0.1 の修正は main に入れてから feat/formulas に取り込む。
+  v0.2 は、ユーザーに試用版で確かめてもらってから main に合流させる。
+- v0.2 の関数は、本物の Excel 16 に 550 式を計算させて突き合わせた(違いは 16 桁目以降の丸めなど数件)。
 - v0.1 を実装済み、未リリース。プラグイン API 2.3 は本体に入った(STsuruga/Graphica#170、2026-12-23 にマージ)。それを含む版のリリース待ち。
   数式(v0.2)を待たずに v0.1 だけ先に出してよい(ユーザー了承済み)。
 - 出たら: CI と README の本体の入れ方を PyPI に替える → Releases の exe でも確認 → Release に zip → 本体の進捗表・plugin_index・Wiki・ハブ。
