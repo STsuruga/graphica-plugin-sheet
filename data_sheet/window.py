@@ -144,6 +144,7 @@ class SheetWindow(QWidget):
         self.find_bar.stepped.connect(self.find_step)
         self.find_bar.replaceRequested.connect(self.replace)
         self.find_bar.closed.connect(self._find_closed)
+        self._find_rects = None  # 範囲を選んで検索を開いたときの、その範囲
         self._found = []        # 検索で見つかったセル(行ごと)
         self._find_timer = QTimer(self)
         self._find_timer.setSingleShot(True)
@@ -495,6 +496,8 @@ class SheetWindow(QWidget):
             self._remember_view()
             self.model.set_sheet(sheet)
             self._freeze_view()
+            self._find_rects = None
+            self.find_bar.set_scope("")
             self._apply_column_widths()
             active, rect, scroll = self._view_states.get(sheet.id, ((0, 0), None, (0, 0)))
             if rect is None:
@@ -716,6 +719,8 @@ class SheetWindow(QWidget):
                 styles.insert(0, [PLAIN] * len(cols))
         text = ranges.block_to_text(values)
         self._clip = {"text": text, "values": values, "contents": contents, "styles": styles,
+                      "column_styles": [sheet.columns[c].style if c < sheet.column_count else PLAIN for c in cols]
+                      if self.grid.is_whole_columns() else None,
                       "cut": (sheet.id, r0, r1, list(cols)) if cut else None, "revision": self.book.revision}
         QApplication.clipboard().setText(text)
 
@@ -734,6 +739,7 @@ class SheetWindow(QWidget):
         r0, c0, r1, c1 = rects[0] if len(rects) == 1 else (*self.grid.active(), *self.grid.active())
         block = self._read_pasted(block, r0, c0)
         styles = clip["styles"] or [[PLAIN] * len(block[0])] * len(block) if own and not values_only else None
+        whole = clip["column_styles"] if styles and r0 == 0 else None  # 列全体を、列の先頭に貼り付ける
         if cut is None and not self.grid.is_whole_columns() and not self.grid.is_whole_rows():
             block = ranges.tile(block, r1 - r0 + 1, c1 - c0 + 1)
             styles = styles and ranges.tile(styles, r1 - r0 + 1, c1 - c0 + 1)
@@ -742,14 +748,18 @@ class SheetWindow(QWidget):
             command = MoveCells(cut, (self.sheet.id, r0, c0))
             if not values_only:
                 source, first, last, cols = cut
-                cleared = [PutStyles(source, first, c, [[PLAIN]] * (last - first + 1)) for c in cols] \
-                    if self.book.sheet(source).has_styles(cols) else []
-                command = Group([command, *cleared, *self._style_commands(r0, c0, styles)], command.text)
+                cleared = []
+                if self.book.sheet(source).has_styles(cols):
+                    cleared = [ChangeStyles(source, [(0, c, None, c)], PLAIN._asdict()) for c in cols] \
+                        if clip["column_styles"] else \
+                        [PutStyles(source, first, c, [[PLAIN]] * (last - first + 1)) for c in cols]
+                command = Group([command, *cleared, *self._style_commands(r0, c0, styles, whole)], command.text)
             if values_only:
                 command = Group([command, SetCells(self.sheet.id, r0, c0, block)], command.text)
             self.run(command)
         else:
-            self.run(Group([SetCells(self.sheet.id, r0, c0, block), *self._style_commands(r0, c0, styles)], "貼り付け"))
+            self.run(Group([SetCells(self.sheet.id, r0, c0, block), *self._style_commands(r0, c0, styles, whole)],
+                           "貼り付け"))
         self.grid.select_range(r0, c0, r0 + len(block) - 1, c0 + len(block[0]) - 1)
 
     def _read_pasted(self, block, r0, c0):
@@ -798,10 +808,14 @@ class SheetWindow(QWidget):
                 commands += self._style_commands(r0, c, styles)
         self.run(Group(commands, "下方向へコピー" if down else "右方向へコピー"))
 
-    def _style_commands(self, r0, c0, block):
-        """書式を置くコマンド。block が None か、元も先も標準のままなら要らない。"""
+    def _style_commands(self, r0, c0, block, columns=None):
+        """書式を置くコマンド。block が None か、元も先も標準のままなら要らない。columns は列全体の書式。"""
         if not block or not block[0]:
             return []
+        if columns and (any(style != PLAIN for style in columns)
+                        or self.sheet.has_styles(range(c0, c0 + len(columns)))):
+            return [ChangeStyles(self.sheet.id, [(0, c0 + i, None, c0 + i)], style._asdict())
+                    for i, style in enumerate(columns)] + [PutStyles(self.sheet.id, r0, c0, block)]
         if all(style == PLAIN for line in block for style in line) and \
                 not self.sheet.has_styles(range(c0, c0 + len(block[0]))):
             return []
@@ -1075,6 +1089,8 @@ class SheetWindow(QWidget):
             single = r1 <= r0 or self.grid.is_whole_columns()
             rect = around if single else (r0, around[1], r1, around[3])
         else:
+            if self.grid.is_whole_columns():  # 表の上の空の行は動かさない
+                r0 = next((r for r in range(r1) if any(sheet.cell(r, c) is not None for c in range(c0, c1 + 1))), r0)
             rect = (r0, c0, r1, c1)
         r0, c0, r1, c1 = rect
         if not any(sheet.cell(r, c) is not None for r in (r0, r1) for c in range(c0, c1 + 1)):
@@ -1112,12 +1128,21 @@ class SheetWindow(QWidget):
     # 検索と置換
 
     def open_find(self, replacing=False):
-        rects, text = self.grid.rects(), ""
-        if len(rects) == 1 and rects[0][:2] == rects[0][2:] and not self.find_bar.isVisible():
-            text = self.model.content_text(*self.grid.active())
-        self.find_bar.open_bar(replacing, "" if looks_like_formula(text) else text)
+        rects, text, scope = self.grid.rects(), "", ""
+        if self.find_bar.isVisible():
+            scope = self.find_bar.scope_check.text().removesuffix(" だけ") if self._find_rects else ""
+        elif len(rects) == 1 and rects[0][:2] == rects[0][2:]:
+            self._find_rects, active = None, self.grid.active()
+            value = self.sheet.cell(*active)
+            if self.sheet.formula(*active) is None:
+                text = value if isinstance(value, str) else self.model.content_text(*active)
+        else:
+            self._find_rects, scope = rects, self._selection_text()
+        self.find_bar.open_bar(replacing, text, scope)
+        self._find()
 
     def _find_closed(self):
+        self._find_timer.stop()
         self._found, self.model.found = [], frozenset()
         self.grid.viewport().update()
         self.grid.setFocus()
@@ -1126,6 +1151,9 @@ class SheetWindow(QWidget):
         """探し直す。go なら、今のセルか、その後ろで最初に見つかったセルへ移る。"""
         self._find_timer.stop()
         self._found = arrange.find_all(self.sheet, self.model.content_text, *self.find_bar.conditions())
+        if self._find_rects and self.find_bar.scope_check.isChecked():
+            self._found = [(r, c) for r, c in self._found
+                           if any(r0 <= r <= r1 and c0 <= c <= c1 for r0, c0, r1, c1 in self._find_rects)]
         self.model.found = frozenset(self._found)
         self.grid.viewport().update()
         if go and self._found:
@@ -1149,13 +1177,15 @@ class SheetWindow(QWidget):
 
     def replace(self, everything):
         """見つかったセルの、編集するときの文字を置き換えて打ち直したことにする(Excel と同じ)。"""
-        if self.find_bar.finish_typing() or self._find_timer.isActive():
+        if self.find_bar.finish_typing() and not everything:
+            return  # まず見つかったセルを見せ、次に押したときに置き換える
+        if self._find_timer.isActive():
             self._find()
         text, case, whole = self.find_bar.conditions()
         _test, change = arrange.matcher(text, case, whole, self.find_bar.new_edit.text())
         active = self.grid.active()
         if not everything and active not in self.model.found:
-            self.find_step(1)  # まず見つかったセルを見せ、次に押したときに置き換える
+            self.find_step(1)
             return
         made, skipped = {}, 0
         for row, col in self._found if everything else [active]:
@@ -1391,8 +1421,8 @@ class SheetWindow(QWidget):
     def _confirm_overwrite(self, path, with_formulas=False):
         text = f"{os.path.basename(path)} はもうあります。置き換えますか?"
         if path.lower().endswith(".xlsx"):
-            text += "\n元のファイルにある書式・グラフ・図形は失われます。" if with_formulas else \
-                "\n元のファイルにある数式・書式・グラフ・図形は失われ、値だけになります。"
+            text += "\n元のファイルにあるグラフ・図形と、罫線や列の幅などの書式は失われます。" if with_formulas else \
+                "\n元のファイルにある数式・グラフ・図形と、罫線や列の幅などの書式は失われます。"
         return QMessageBox.question(self, WINDOW_TITLE, text) == QMessageBox.StandardButton.Yes
 
     def _write(self, path, scope, selection, with_names, with_formulas=False):

@@ -46,7 +46,7 @@ def is_date_format(code):
 
 def with_decimals(code, value, step):
     """小数の桁を step だけ増減した表示形式。標準のときは、今見えている桁数から数える。"""
-    if is_date_format(code):
+    if is_date_format(code) or (not code and isinstance(value, dt.datetime)):
         return code
     if not code:
         text = display_text(value) if is_number(value) else "0"

@@ -26,11 +26,12 @@ class FindBar(QWidget):
         self.count_label.setMinimumWidth(self.fontMetrics().horizontalAdvance("99999 / 99999 件"))
         self.case_check = QCheckBox("大文字と小文字を区別")
         self.whole_check = QCheckBox("セル全体が一致")
+        self.scope_check = QCheckBox()  # 範囲を選んで開いたときだけ出す
         find_row, self.replace_row = QHBoxLayout(), QWidget()
         find_row.setSpacing(6)
         find_row.addWidget(IconButton("", "chevron-up", lambda: self.stepped.emit(-1), tool_tip="前を検索(Shift+Enter)"))
         find_row.addWidget(IconButton("", "chevron-down", lambda: self.stepped.emit(1), tool_tip="次を検索(Enter)"))
-        for widget in (self.count_label, self.case_check, self.whole_check):
+        for widget in (self.count_label, self.case_check, self.whole_check, self.scope_check):
             find_row.addWidget(widget)
         find_row.addStretch(1)
         find_row.addWidget(IconButton("", "x", self.close_bar, tool_tip="閉じる(Esc)"))
@@ -40,7 +41,7 @@ class FindBar(QWidget):
         buttons.addWidget(IconButton("置換", "replace", lambda: self.replaceRequested.emit(False),
                                      tool_tip="選んでいるセルを置き換えて次へ(Enter)"))
         buttons.addWidget(IconButton("すべて置換", "replace", lambda: self.replaceRequested.emit(True),
-                                     tool_tip="このシートの全部を置き換える"))
+                                     tool_tip="見つかった全部を置き換える"))
         buttons.addStretch(1)
         grid.addWidget(self.text_edit, 0, 0)
         grid.addLayout(find_row, 0, 1)
@@ -52,7 +53,7 @@ class FindBar(QWidget):
         self._timer.setInterval(_DELAY_MS)
         self._timer.timeout.connect(self.changed)
         self.text_edit.textChanged.connect(lambda _text: self._timer.start())
-        for check in (self.case_check, self.whole_check):
+        for check in (self.case_check, self.whole_check, self.scope_check):
             check.toggled.connect(lambda _on: self.changed.emit())
         self.hide()
 
@@ -66,8 +67,9 @@ class FindBar(QWidget):
                             " border-radius: 5px; padding: 5px 8px; }")
         return field
 
-    def open_bar(self, replacing, text):
-        """text は、選んでいるセルの文字。空なら前に探した文字のまま。"""
+    def open_bar(self, replacing, text, scope=""):
+        """text は、選んでいるセルの文字。空なら前に探した文字のまま。scope は選んでいる範囲の名前。"""
+        self.set_scope(scope)
         self.new_edit.setVisible(replacing)
         self.replace_row.setVisible(replacing)
         if text:
@@ -75,7 +77,14 @@ class FindBar(QWidget):
         self.show()
         self.text_edit.setFocus()
         self.text_edit.selectAll()
-        self._timer.start()
+        self._timer.stop()  # 開いただけでは選択を動かさない
+
+    def set_scope(self, scope):
+        self.scope_check.blockSignals(True)
+        self.scope_check.setText(f"{scope} だけ")
+        self.scope_check.setChecked(bool(scope))
+        self.scope_check.setVisible(bool(scope))
+        self.scope_check.blockSignals(False)
 
     def close_bar(self):
         self._timer.stop()
@@ -103,7 +112,6 @@ class FindBar(QWidget):
             self.close_bar()
         elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if self.new_edit.hasFocus():
-                self.finish_typing()
                 self.replaceRequested.emit(False)
             elif not self.finish_typing():
                 self.stepped.emit(-1 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1)

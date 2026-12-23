@@ -406,7 +406,10 @@ class CellDelegate(QStyledItemDelegate):
         super().destroyEditor(editor, index)
 
     def setEditorData(self, editor, index):
-        editor.setText(index.data(Qt.ItemDataRole.EditRole))
+        # 書式の変更などで表が描き直されるたびに呼ばれるので、打っている文字を消さないよう最初の1回だけ入れる
+        if not editor.property("loaded"):
+            editor.setProperty("loaded", True)
+            editor.setText(index.data(Qt.ItemDataRole.EditRole))
 
     def setModelData(self, editor, model, index):
         if editor.text() != index.data(Qt.ItemDataRole.EditRole):

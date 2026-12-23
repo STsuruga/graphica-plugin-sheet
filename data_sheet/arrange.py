@@ -77,7 +77,11 @@ def sort_command(sheet, rect, keys):
     outside = [column for c, column in enumerate(sheet.columns) if not c0 <= c <= c1]
     if not any(value is not None for column in outside for value in column.cells[r0:r1 + 1]):
         # 行を丸ごと動かせるなら行の id も動くので、グラフで除外した点などが同じ行に付いていく
-        return SortRows(sheet.id, r0, order)
+        command = SortRows(sheet.id, r0, order)
+        moving = set(sheet.row_ids[r0:r1 + 1])
+        kept = [PutStyles(sheet.id, r0, c, sheet.style_block(range(r0, r1 + 1), [c]) or [[PLAIN]] * len(order))
+                for c, column in enumerate(sheet.columns) if not c0 <= c <= c1 and not moving.isdisjoint(column.styles)]
+        return Group([command, *kept], command.text) if kept else command  # 範囲の外の書式は、元の場所に残す
     cols = range(c0, c1 + 1)
     commands = [SetCells(sheet.id, r0, c0, [[sheet.content(row, c) for c in cols] for row in order])]
     styles = sheet.style_block(order, cols)
@@ -124,6 +128,6 @@ def replaced(value, content, replace):
     """
     if isinstance(value, str) and content == "'" + value:
         new = replace(value)
-        return None if new == value else "'" + new
+        return None if new == value else new and "'" + new
     new = replace(content)
     return None if new == content else new
