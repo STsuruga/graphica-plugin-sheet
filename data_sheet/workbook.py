@@ -6,6 +6,7 @@
   コピーや編集のように中身ごと扱う側は content / content_block を使う(数式のセルでは Formula が返る)。
 - 列の id はデータセットとのつながり(Link)が使う。列を動かしても、つながりが切れない。
 """
+from bisect import bisect_right
 from collections import namedtuple
 from dataclasses import dataclass, field
 
@@ -15,7 +16,8 @@ from .styles import PLAIN
 
 HISTORY_LIMIT = 200
 
-# kind: "cells"(rows / cols の範囲の値)、"names"(列の名前)、"rows" / "columns"(行・列の増減や移動)、"sheets"
+# kind: "cells"(rows / cols の範囲の値)、"names"(列の名前)、"rows" / "columns"(行・列の増減や移動)、
+# "filter"(見せる行)、"sheets"
 # moved は、並べ替えで中身だけが動いたときの {元の行の id: 移った先の行の id}
 Change = namedtuple("Change", "kind sheet_id rows cols moved", defaults=(None, None, None))
 
@@ -39,6 +41,8 @@ class Sheet:
         self.next_row_id = 0
         self.next_column_id = 0
         self.frozen = (0, 0)  # スクロールしても残す、先頭の行と列の数
+        self.filter = None         # filters.Filter
+        self.hidden = frozenset()  # フィルターで隠した行の id。消した行の分も残る(元に戻せる)
 
     @classmethod
     def from_rows(cls, sheet_id, name, rows, names=(), row_ids=None):
@@ -113,6 +117,22 @@ class Sheet:
         """両端を含む範囲の値(行のリスト)。"""
         return [[self.cell(r, c) for c in range(c0, c1 + 1)] for r in range(r0, r1 + 1)]
 
+    def shown_rows(self, r0, r1):
+        """r0〜r1 行目のうち、フィルターで隠れていない行。"""
+        rows = range(r0, r1 + 1)
+        if not self.hidden:
+            return rows
+        ids, count = self.row_ids, len(self.row_ids)
+        return [row for row in rows if row >= count or ids[row] not in self.hidden]
+
+    def shown_from(self, r0, count):
+        """r0 行目から下の、隠れていない count 行。"""
+        shown = list(self.shown_rows(r0, max(self.row_count, r0) - 1)[:count])
+        return shown + list(range(max(self.row_count, r0), max(self.row_count, r0) + count - len(shown)))
+
+    def hidden_rows(self):
+        return [row for row, row_id in enumerate(self.row_ids) if row_id in self.hidden] if self.hidden else []
+
     def used_rows(self, cols=None):
         """最後の空でない行の次の番号。"""
         columns = self.columns if cols is None else [self.columns[c] for c in cols if c < len(self.columns)]
@@ -166,6 +186,21 @@ class Sheet:
             column.cells[r0:r0 + len(block)] = values
 
 
+def shifted_by_insert(first, last, at, count):
+    """at に count 行を入れたあとの、行の範囲。last が None(列の最後まで)なら、先頭に入れた行も含める。"""
+    if at < first or (at == first and last is not None):
+        first += count
+    return first, last + count if last is not None and at <= last else last
+
+
+def shifted_by_delete(first, last, at, count):
+    end = at + count
+    first = first - count if first >= end else min(first, at)
+    if last is not None and last >= at:
+        last = last - count if last >= end else at - 1
+    return first, last
+
+
 @dataclass
 class LinkColumn:
     """つながりの1列。column_id が None なら行番号(1, 2, 3 …)。"""
@@ -185,6 +220,8 @@ class Link:
     last_row: int | None = None
     header_row: int | None = None
     dataset_name: str = ""  # こちらで付けた名前。本体で変えられていなければ、見出しの変更に合わせて直す
+    # 本体で足した列(計算した列など)の、フィルターで隠れている行の値 {列名: {行の id: 値}}。また見せたときに戻す
+    aside: dict = field(default_factory=dict)
 
     @property
     def is_empty(self):
@@ -193,11 +230,7 @@ class Link:
     def rows_inserted(self, at, count):
         if self.header_row is not None and at <= self.header_row:
             self.header_row += count
-        # 列の最後までのつながりは、先頭に挿入した行もデータに含める
-        if at < self.first_row or (at == self.first_row and self.last_row is not None):
-            self.first_row += count
-        if self.last_row is not None and at <= self.last_row:
-            self.last_row += count
+        self.first_row, self.last_row = shifted_by_insert(self.first_row, self.last_row, at, count)
 
     def rows_deleted(self, at, count):
         end = at + count
@@ -206,15 +239,7 @@ class Link:
                 self.header_row = None
             elif self.header_row >= end:
                 self.header_row -= count
-        if self.first_row >= end:
-            self.first_row -= count
-        elif self.first_row > at:
-            self.first_row = at
-        if self.last_row is not None:
-            if self.last_row >= end:
-                self.last_row -= count
-            elif self.last_row >= at:
-                self.last_row = at - 1
+        self.first_row, self.last_row = shifted_by_delete(self.first_row, self.last_row, at, count)
 
     def row_state(self):
         return self.first_row, self.last_row, self.header_row
@@ -422,6 +447,24 @@ class SortCells(SetCells):
         return [change._replace(moved=moved) for change in changes]
 
 
+class SetFilter:
+    """フィルターと、隠す行の id を替える(filters.set_filter で作る)。"""
+
+    def __init__(self, sheet_id, chosen, hidden, text="フィルター"):
+        self.sheet_id, self.state, self.text = sheet_id, (chosen, hidden), text
+
+    def do(self, book):
+        sheet = book.sheet(self.sheet_id)
+        self._old = sheet.filter, sheet.hidden
+        sheet.filter, sheet.hidden = self.state
+        return [Change("filter", self.sheet_id)]
+
+    def undo(self, book):
+        sheet = book.sheet(self.sheet_id)
+        sheet.filter, sheet.hidden = self._old
+        return [Change("filter", self.sheet_id)]
+
+
 class _StyleCommand:
     """列ごとの書式を写しておいて、元に戻す。"""
 
@@ -459,7 +502,9 @@ class ChangeStyles(_StyleCommand):
                 else:
                     for row_id in sheet.row_ids[r0:r1 + 1]:
                         column.styles[row_id] = column.styles.get(row_id, column.style)._replace(**self.changes)
-                column.styles = {i: style for i, style in column.styles.items() if style != column.style}
+        for c in self._old:
+            column = sheet.columns[c]
+            column.styles = {i: style for i, style in column.styles.items() if style != column.style}
 
 
 class PutStyles(_StyleCommand):
@@ -582,30 +627,105 @@ class InsertRows:
 
 
 class DeleteRows:
-    def __init__(self, sheet_id, at, count, text="行の削除"):
-        self.sheet_id, self.at, self.count, self.text = sheet_id, at, count, text
+    """at から count 行を消す。離れた行は runs(昇順の (始まり, 数) の並び)で渡すと、1回で済むので速い。"""
+
+    def __init__(self, sheet_id, at=0, count=1, text="行の削除", runs=None):
+        self.sheet_id, self.runs, self.text = sheet_id, list(runs or [(at, count)]), text
 
     def do(self, book):
         sheet = book.sheet(self.sheet_id)
-        self._links = {link.dataset_id: link.row_state() for link in book.links if link.sheet_id == sheet.id}
-        self._removed = _delete_rows(book, sheet, self.at, self.count)
-        self._formulas = _shift_references(book, sheet.id, 0, self.at, -self.count)
-        return [Change("rows", sheet.id, (self.at, None))]
+        linked = [link for link in book.links if link.sheet_id == sheet.id]
+        self._links = {link.dataset_id: link.row_state() for link in linked}
+        self._filter = sheet.filter
+        self._ids = _without_runs(sheet.row_ids, self.runs)
+        self._contents = []
+        for column in sheet.columns:
+            formulas = {i: column.formulas.pop(i) for i in self._ids if i in column.formulas} if column.formulas else {}
+            self._contents.append((_without_runs(column.cells, self.runs), formulas))
+        for at, count in reversed(self.runs):  # 下から順なら、残りの番号がずれない
+            for link in linked:
+                link.rows_deleted(at, count)
+            if sheet.filter is not None:
+                sheet.filter = sheet.filter.rows_deleted(at, count)
+        self._formulas = self._close_references(book, sheet.id)
+        return [Change("rows", sheet.id, (self.runs[0][0], None))]
 
     def undo(self, book):
         sheet = book.sheet(self.sheet_id)
-        _insert_rows(book, sheet, self.at, *self._removed)
+        _with_runs(sheet.row_ids, self.runs, self._ids)
+        for index, column in enumerate(sheet.columns):
+            # 削除のあとに増えた列には、戻す値が無い
+            cells, formulas = self._contents[index] if index < len(self._contents) else ([None] * len(self._ids), {})
+            _with_runs(column.cells, self.runs, cells)
+            column.formulas.update(formulas)
         book.restore_formulas(self._formulas)
-        # 削った範囲は挿入の逆算では戻らないので、削除の前の範囲に戻す(後から作ったつながりは逆算のまま)
+        sheet.filter = self._filter
         for link in book.links:
-            if link.sheet_id == sheet.id and link.dataset_id in self._links:
+            if link.sheet_id != sheet.id:
+                continue
+            # 削った範囲は挿入の逆算では戻らないので、削除の前の範囲に戻す(後から作ったつながりは逆算のまま)
+            if link.dataset_id in self._links:
                 link.restore_rows(self._links[link.dataset_id])
-        return [Change("rows", sheet.id, (self.at, None))]
+            else:
+                for at, count in self.runs:
+                    link.rows_inserted(at, count)
+        return [Change("rows", sheet.id, (self.runs[0][0], None))]
+
+    def _close_references(self, book, sheet_id):
+        starts, gone_before = [at for at, _count in self.runs], [0]
+        for _at, count in self.runs:
+            gone_before.append(gone_before[-1] + count)
+        firsts = [at - gone for at, gone in zip(starts, gone_before)]  # 消したあとの番号での、消した所
+
+        def left_before(row):
+            """row より上に残る行の数(= 残る行なら、消したあとの番号)。"""
+            index = bisect_right(starts, row - 1) - 1
+            if index < 0:
+                return row
+            at, count = self.runs[index]
+            return row - gone_before[index] - min(count, row - at)
+
+        def move(target, rows, cols):
+            if target != sheet_id or rows is None:
+                return target, rows, cols
+            first, last = left_before(rows[0]), left_before(rows[1] + 1) - 1
+            return (target, (first, last), cols) if first <= last else None
+
+        def place(_sheet_id, row, col):
+            """今の番地にあるセルの、消す前の番地。"""
+            return row + gone_before[bisect_right(firsts, row)], col
+
+        return book.move_references(sheet_id, move, place)
+
+
+def _without_runs(values, runs):
+    """values から runs の所を抜き、抜いたものを返す。"""
+    removed, kept, end = [], [], 0
+    for at, count in runs:
+        kept += values[end:at]
+        end = at + count
+        removed += values[at:end]
+    values[:] = kept + values[end:]
+    return removed
+
+
+def _with_runs(values, runs, removed):
+    """_without_runs の逆。"""
+    made, used, taken = [], 0, 0
+    for at, count in runs:
+        gap = at - len(made)
+        made += values[used:used + gap]
+        used += gap
+        made += removed[taken:taken + count]
+        taken += count
+    values[:] = made + values[used:]
 
 
 def _insert_rows(book, sheet, at, ids, contents):
     """contents は列ごとの (値, 数式)。"""
     sheet.row_ids[at:at] = ids
+    if sheet.filter is not None:
+        sheet.filter = sheet.filter.rows_inserted(at, len(ids))
     for index, column in enumerate(sheet.columns):
         # 削除のあとに増えた列には、戻す値が無い
         cells, formulas = contents[index] if index < len(contents) else ([None] * len(ids), {})
@@ -620,6 +740,8 @@ def _delete_rows(book, sheet, at, count):
     end = at + count
     ids = sheet.row_ids[at:end]
     del sheet.row_ids[at:end]
+    if sheet.filter is not None:
+        sheet.filter = sheet.filter.rows_deleted(at, count)
     contents = []
     for column in sheet.columns:
         formulas = {row_id: column.formulas.pop(row_id) for row_id in ids if row_id in column.formulas}

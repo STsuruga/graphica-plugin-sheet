@@ -2,6 +2,7 @@
 import datetime as dt
 
 from .address import cell_label
+from .filters import Compare, Filter, Values
 from .formula import FormulaSyntaxError, bounds, inside
 from .styles import PLAIN, Style
 from .values import ERRORS, CellError
@@ -80,6 +81,26 @@ def _decode_styles(sheet, data):
                     column.styles.update(dict.fromkeys(sheet.row_ids[start:start + count], known[number]))
 
 
+def _encode_filter(sheet):
+    chosen = sheet.filter
+    return {"first": chosen.first_row, "last": chosen.last_row, "columns": list(chosen.column_ids),
+            "hidden": _runs(sheet.hidden_rows()),
+            "conditions": [[i, {"values": sorted(c.shown)} if isinstance(c, Values) else
+                            {"tests": [list(test) for test in c.tests], "either": c.either}]
+                           for i, c in chosen.conditions.items()]}
+
+
+def _decode_filter(sheet, data):
+    conditions = {i: Values(frozenset(c["values"])) if "values" in c else
+                  Compare(tuple((name, text) for name, text in c["tests"]), bool(c["either"]))
+                  for i, c in data["conditions"]}
+    for condition in conditions.values():
+        condition.test()  # 知らない条件なら、ここで読めないと分かる
+    sheet.filter = Filter(data["first"], data["last"], tuple(data["columns"]), conditions)
+    runs = data["hidden"]
+    sheet.hidden = frozenset(i for start, count in zip(runs[::2], runs[1::2]) for i in sheet.row_ids[start:start + count])
+
+
 def _all_inside(formula, row, col):
     return all(inside(*bounds(ref, row, col)) for ref in formula.refs if hasattr(ref, "sheet"))
 
@@ -117,6 +138,8 @@ def to_data(book):
                 data["columns"][col]["formulas"] = _encode_formulas(book, sheet, col, column)
         if any(sheet.frozen):
             data["frozen"] = list(sheet.frozen)
+        if sheet.filter is not None:
+            data["filter"] = _encode_filter(sheet)
         if sheet.has_styles():
             data["styles"] = _encode_styles(sheet, data["columns"])
         if sheet.row_ids != list(range(sheet.row_count)):
@@ -126,6 +149,8 @@ def to_data(book):
         "dataset": link.dataset_id, "sheet": link.sheet_id, "first": link.first_row, "last": link.last_row,
         "header": link.header_row, "dataset_name": link.dataset_name,
         "columns": [{"id": c.column_id, "name": c.name, "title": c.title, "raw": c.raw} for c in link.columns],
+        **({"aside": {name: [[i, _encode(v)] for i, v in values.items()] for name, values in link.aside.items()}}
+           if link.aside else {}),
     } for link in book.links]
     form = FORMAT if any(sheet.has_formulas() for sheet in book.sheets) else PLAIN_FORMAT
     return {"format": form, "active": book.active_id, "next_sheet": book.next_sheet_id,
@@ -145,6 +170,7 @@ def from_data(data):
             entry["dataset"], entry["sheet"],
             [LinkColumn(c["id"], c["name"], c.get("title", ""), c.get("raw", False)) for c in entry["columns"]],
             entry["first"], entry["last"], entry["header"], entry.get("dataset_name", ""),
+            {name: {i: _decode(v) for i, v in values} for name, values in entry.get("aside", {}).items()},
         ) for entry in data["links"]]
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
         raise StorageError("プロジェクトに入っているシートのデータが壊れています。") from e
@@ -176,6 +202,8 @@ def _sheet(data):
         sheet.frozen = (max(int(rows), 0), max(int(cols), 0))
     if "styles" in data:
         _decode_styles(sheet, data)
+    if "filter" in data:
+        _decode_filter(sheet, data["filter"])
     sheet.next_row_id = max(data["next_row"], max(sheet.row_ids, default=-1) + 1)
     sheet.next_column_id = max(data["next_column"], max((c.id for c in sheet.columns), default=-1) + 1)
     return sheet

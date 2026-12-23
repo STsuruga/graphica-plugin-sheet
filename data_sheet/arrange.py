@@ -62,7 +62,7 @@ def _text_key(text):
     return [(0, _SYMBOLS.index(ch)) if ch in _SYMBOLS else (1, ord(ch)) for ch in plain], whole
 
 
-def _key(value):
+def sort_key(value):
     """Excel の昇順: 数値と日付、文字、真偽値、エラー。"""
     if type(value) is CellError:
         return 3, 0
@@ -74,13 +74,22 @@ def _key(value):
 
 
 def sorted_rows(sheet, r0, r1, keys):
-    """r0〜r1 行目を並べ替えたあとの、元の行の番号の並び。keys は [(列, 降順か)]。空のセルはいつも最後。"""
-    order = list(range(r0, r1 + 1))
+    """r0〜r1 行目を並べ替えたあとの、元の行の番号の並び。keys は [(列, 降順か)]。空のセルはいつも最後。
+
+    フィルターで隠れている行は動かさない(Excel と同じ)。
+    """
+    shown = sheet.shown_rows(r0, r1)
+    order = list(shown)
     for col, descending in reversed(keys):
         filled = [row for row in order if sheet.cell(row, col) is not None]
         empty = [row for row in order if sheet.cell(row, col) is None]
-        order = sorted(filled, key=lambda row, col=col: _key(sheet.cell(row, col)), reverse=descending) + empty
-    return order
+        order = sorted(filled, key=lambda row, col=col: sort_key(sheet.cell(row, col)), reverse=descending) + empty
+    if len(order) == r1 - r0 + 1:
+        return order
+    everything = list(range(r0, r1 + 1))
+    for place, row in zip(shown, order):
+        everything[place - r0] = row
+    return everything
 
 
 def sort_command(sheet, rect, keys):

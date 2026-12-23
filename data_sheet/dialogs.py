@@ -133,7 +133,7 @@ class PlotDialog(QDialog):
             titles[link.columns[1].column_id] = frames.title_of(self.sheet, link.columns[1], link.header_row)
         for row, col in enumerate(self.cols):
             self.table.item(row, 1).setText(titles[self.sheet.columns[col].id])
-            sample = [display_text(v) for v in self.sheet.columns[col].cells[first:end] if v is not None][:4]
+            sample = [display_text(v) for v in (self.sheet.cell(r, col) for r in self.sheet.shown_rows(first, end - 1)) if v is not None][:4]
             self.table.item(row, 3).setText(", ".join(sample) or "(空)")
         several = self.roles().count(frames.Y) > 1
         self.split_choice.setEnabled(several)
@@ -184,6 +184,10 @@ class LinksDialog(QDialog):
             lost = self.manager.lost_cells.get(link.dataset_id)
             if lost and self.manager.state(link) == links.OK:
                 state += f"(文字の {lost} 個は欠損)"
+            if sheet is not None and sheet.hidden:
+                start, end = frames.row_range(sheet, link)
+                away = end - start - len(sheet.shown_rows(start, end - 1))
+                state += f"(フィルターで {away:,} 行を除外)" if away else ""
             for col, text in enumerate((ds.name if ds else link.dataset_name or "(削除済み)",
                                         frames.link_label(sheet, link) if sheet else "(シートがありません)", state)):
                 self.table.setItem(row, col, QTableWidgetItem(text))
@@ -210,7 +214,7 @@ class LinksDialog(QDialog):
 class ExportDialog(QDialog):
     ALL, SHEET, SELECTION = "all", "sheet", "selection"
 
-    def __init__(self, sheet_name, selection_text, sheet_count, has_names, has_formulas=False, parent=None):
+    def __init__(self, sheet_name, selection_text, sheet_count, has_names, has_formulas=False, parent=None, has_hidden=False):
         super().__init__(parent)
         self.setWindowTitle("エクスポート")
         layout = QVBoxLayout(self)
@@ -234,6 +238,10 @@ class ExportDialog(QDialog):
         self.formulas_check.setChecked(has_formulas)
         self.formulas_check.setVisible(has_formulas)
         layout.addWidget(self.formulas_check)
+        self.hidden_check = QCheckBox("フィルターで隠れている行も入れる")
+        self.hidden_check.setChecked(True)
+        self.hidden_check.setVisible(has_hidden)
+        layout.addWidget(self.hidden_check)
         layout.addWidget(_buttons(self, "保存先を選ぶ..."))
 
     def scope(self):
@@ -479,8 +487,9 @@ class SeriesDialog(QDialog):
         shown = [display_text(v) for v in values] if n <= 5 else \
             [display_text(v) for v in values[:3]] + ["…", display_text(values[-1])]
         down = not self.is_horizontal()
-        where = range_label(self.row, self.col, self.row + (n - 1 if down else 0), self.col + (0 if down else n - 1))
-        cells = (self.sheet.cell(self.row + (i if down else 0), self.col + (0 if down else i)) for i in range(n))
+        rows = self.sheet.shown_from(self.row, n) if down else [self.row]  # フィルターで隠れている行は飛ばす
+        where = range_label(self.row, self.col, rows[-1], self.col + (0 if down else n - 1))
+        cells = (self.sheet.cell(rows[i if down else 0], self.col + (0 if down else i)) for i in range(n))
         used = sum(value is not None for value in cells)
         text = f"{', '.join(shown)}({n:,} 個)\n{where} に入れます。"
         if used:

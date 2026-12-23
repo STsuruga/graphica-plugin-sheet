@@ -54,6 +54,17 @@ def merge_rects(rects):
     return r0, r1, sorted(by_column)
 
 
+def runs(numbers):
+    """昇順の番号を、続いているものごとの (始まり, 数) にする。"""
+    found = []
+    for number in numbers:
+        if found and number == found[-1][0] + found[-1][1]:
+            found[-1][1] += 1
+        else:
+            found.append([number, 1])
+    return [tuple(run) for run in found]
+
+
 def block_to_text(block):
     """Excel に貼り付けられるタブ区切りの文字。"""
     buffer = io.StringIO()
