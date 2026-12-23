@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 from . import ranges
 from .address import column_letters
-from .formula_edit import REFERENCE_COLORS, FormulaInput
+from .formula_edit import FormulaInput
 from .values import CellError, display_text, edit_text, is_number
 
 MIN_ROWS, MIN_COLUMNS = 100, 26
@@ -341,6 +341,7 @@ class GridView(QTableView):
     clearRequested = Signal()
     fillRequested = Signal(object, object, bool)   # 元の範囲, 埋める範囲((r0, c0, r1, c1)), Ctrl を押しているか
     fillDownRequested = Signal()                   # つまみのダブルクリック
+    formulaInputChanged = Signal()                 # 数式の欄に入ったか、出た
     cellTyping = Signal(str)                       # セルの中で打っている文字
 
     _HANDLE = 7       # 右下のつまみの大きさ(px)
@@ -495,7 +496,9 @@ class GridView(QTableView):
         """数式の欄に入った(field)か、出た(leaving)。番地を入れられる間は、表を押しても欄から抜けないようにする。"""
         if field is None and leaving is not self._formula_input:
             return
-        self._formula_input = field
+        changed, self._formula_input = field is not self._formula_input, field
+        if changed:
+            self.formulaInputChanged.emit()
         if field is None:
             self._point, self._pointing = None, False
         pointing = field is not None and field.can_point()
@@ -505,6 +508,9 @@ class GridView(QTableView):
         self.setFocusPolicy(policy)
         self.viewport().setFocusPolicy(policy)
         self.viewport().update()
+
+    def is_typing_formula(self):
+        return self._formula_input is not None
 
     def _point_to(self, start, end):
         self._point = (start, end)
@@ -529,12 +535,12 @@ class GridView(QTableView):
 
     def _paint_references(self, painter):
         model = self.model()
-        for number, (rows, cols) in enumerate(self._formula_input.references()):
+        for rows, cols, name in dict.fromkeys(found[2:] for found in self._formula_input.references()):
             (r0, r1), (c0, c1) = rows or (0, model.rowCount() - 1), cols or (0, model.columnCount() - 1)
             if r0 >= model.rowCount() or c0 >= model.columnCount():
                 continue
             rect = self._rect_on_screen((r0, c0, min(r1, model.rowCount() - 1), min(c1, model.columnCount() - 1)))
-            color = QColor(REFERENCE_COLORS[number % len(REFERENCE_COLORS)])
+            color = QColor(name)
             painter.setPen(QPen(color, 2))
             painter.drawRect(rect.adjusted(0, 0, -1, -1))
             color.setAlpha(28)

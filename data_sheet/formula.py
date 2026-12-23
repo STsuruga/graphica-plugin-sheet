@@ -292,7 +292,7 @@ def _reference_matches(text):
 
 
 def references_in(text):
-    """同じシートの番地の [((最初の行, 最後の行) か None, (最初の列, 最後の列) か None)]。書いてある順。"""
+    """同じシートの番地の [(文字の始まり, 終わり, (最初の行, 最後の行) か None, (最初の列, 最後の列) か None)]。書いてある順。"""
     found = []
     for match in _reference_matches(_to_ascii(text)):
         if "!" in match.group():
@@ -301,7 +301,7 @@ def references_in(text):
                 for end in match.group().split(":")]
         rows = sorted(int(digits) - 1 for _letters, digits in ends) if ends[0][1] else None
         cols = sorted(column_index(letters) for letters, _digits in ends) if ends[0][0] else None
-        found.append((rows and (rows[0], rows[-1]), cols and (cols[0], cols[-1])))
+        found.append((match.start(), match.end(), rows and (rows[0], rows[-1]), cols and (cols[0], cols[-1])))
     return found
 
 

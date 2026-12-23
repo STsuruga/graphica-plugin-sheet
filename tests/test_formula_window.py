@@ -142,6 +142,23 @@ def test_pointing_with_the_mouse_and_the_arrow_keys(drive):
     assert d.w.grid.active() == (0, 0) and d.w.grid.focusPolicy() == Qt.FocusPolicy.StrongFocus
 
 
+def test_references_in_the_text_have_the_colors_of_their_frames(drive):
+    from data_sheet.formula_edit import REFERENCE_COLORS
+    d = drive()
+    d.at(0, 2)
+    d.type("=A1+B1*$A$1+data!A2&\"B1\"")
+    editor = QApplication.focusWidget()
+    found = [(editor.text()[start:end], color) for start, end, _r, _c, color in editor.references()]
+    assert found == [("A1", REFERENCE_COLORS[0]), ("B1", REFERENCE_COLORS[1]), ("$A$1", REFERENCE_COLORS[0])]
+    assert editor.cursorPosition() == len(editor.text()) and not editor.hasSelectedText()
+    d.key(K.Key_Return, K.Key_Up)
+    d.key(K.Key_F2)                     # 入力済みの数式も、編集を始めた時点で色と枠が付く
+    assert d.w.grid.is_typing_formula() and len(QApplication.focusWidget().references()) == 3
+    d.key(K.Key_Z, modifiers=M.ControlModifier)     # 色付けが、欄の中の「元に戻す」を壊さない
+    d.key(K.Key_Escape)
+    assert not d.w.grid.is_typing_formula() and d.text(0, 2).startswith("=A1+B1")
+
+
 def test_clicking_elsewhere_after_a_complete_formula_enters_it(drive):
     d = drive()
     d.at(0, 2)

@@ -6,7 +6,7 @@ import re
 
 from graphica.plugin import ui
 from PySide6.QtCore import QPoint, Qt, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QInputMethodEvent, QPainter, QTextCharFormat
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QWidget
 
 from .address import cell_label, range_label
@@ -62,7 +62,9 @@ class FormulaInput(QLineEdit):
         self._hints = None
         self._choosing = False
         self._pointed = None  # 表を押して入れた番地の (始まり, 終わり)。続けて押すと入れ替わる
+        self._composing = False  # 日本語入力の変換中
         self.textEdited.connect(self._edited)
+        self.textChanged.connect(lambda _text: self.recolor())
         self.textChanged.connect(lambda _text: self.grid.viewport().update())
         self.cursorPositionChanged.connect(lambda _old, _new: self._refresh())
 
@@ -102,8 +104,39 @@ class FormulaInput(QLineEdit):
         self.setCursorPosition(start + len(label))
 
     def references(self):
-        """今のシートの番地 [(行の範囲, 列の範囲)]。書いてある順。"""
-        return references_in(self.text()) if self.is_formula() else []
+        """今のシートの番地 [(文字の始まり, 終わり, 行の範囲, 列の範囲, 色)]。同じ場所の番地は同じ色にする。"""
+        if not self.is_formula():
+            return []
+        colors, found = {}, []
+        for start, end, rows, cols in references_in(self.text()):
+            color = REFERENCE_COLORS[colors.setdefault((rows, cols), len(colors)) % len(REFERENCE_COLORS)]
+            found.append((start, end, rows, cols, color))
+        return found
+
+    def is_colored(self):
+        return True
+
+    def recolor(self):
+        """番地の文字を、表に出している枠と同じ色にする。"""
+        if self._composing:
+            return
+        attributes = []
+        for start, end, _rows, _cols, color in self.references() if self.is_colored() else ():
+            style = QTextCharFormat()
+            style.setForeground(QColor(color))
+            attributes.append(QInputMethodEvent.Attribute(
+                QInputMethodEvent.AttributeType.TextFormat, start - self.cursorPosition(), end - start, style))
+        # QLineEdit で文字の一部に色を付ける方法は、変換中の文字の書式として渡すことだけ
+        super().inputMethodEvent(QInputMethodEvent("", attributes))
+
+    def inputMethodEvent(self, event):
+        self._composing = bool(event.preeditString())
+        super().inputMethodEvent(event)
+        self.recolor()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._refresh()
 
     # 候補
 
@@ -267,6 +300,10 @@ class _BarInput(FormulaInput):
     def __init__(self, bar, grid):
         super().__init__(grid)
         self.bar = bar
+        grid.formulaInputChanged.connect(self.recolor)
+
+    def is_colored(self):
+        return self.grid.is_typing_formula()  # 選んでいるだけのときは、表にも枠を出さないので色を付けない
 
     def event(self, event):
         if event.type() == event.Type.KeyPress and event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
