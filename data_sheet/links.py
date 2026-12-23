@@ -114,6 +114,7 @@ class LinkManager:
 
     def sheet_changed(self, changes):
         """シートの変更をグラフに反映する。関係するつながりだけを作り直し、描き直しは1回にまとめる。"""
+        changes = [change for change in changes if change.kind != "styles"]  # 書式はグラフに関係しない
         affected = [link for link in self.book.links if any(self._touches(link, change) for change in changes)]
         if not affected:
             return

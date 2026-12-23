@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 from .formula import Formula, formula_text, looks_like_formula, move_formula, parse_formula
 from .recalc import Engine
+from .styles import PLAIN
 
 HISTORY_LIMIT = 200
 
@@ -24,6 +25,8 @@ class Column:
     name: str = ""
     cells: list = field(default_factory=list)
     formulas: dict = field(default_factory=dict)  # {行の id: Formula}
+    style: object = PLAIN                         # 列全体の書式
+    styles: dict = field(default_factory=dict)    # {行の id: Style}。列の書式と違うセルだけ。消した行の分も残る(元に戻せる)
 
 
 class Sheet:
@@ -34,6 +37,7 @@ class Sheet:
         self.row_ids = []
         self.next_row_id = 0
         self.next_column_id = 0
+        self.frozen = (0, 0)  # スクロールしても残す、先頭の行と列の数
 
     @classmethod
     def from_rows(cls, sheet_id, name, rows, names=(), row_ids=None):
@@ -65,6 +69,23 @@ class Sheet:
         if col < len(self.columns) and row < len(self.row_ids):
             return self.columns[col].formulas.get(self.row_ids[row])
         return None
+
+    def style(self, row, col):
+        if col >= len(self.columns):
+            return PLAIN
+        column = self.columns[col]
+        if column.styles and row < len(self.row_ids):
+            return column.styles.get(self.row_ids[row], column.style)
+        return column.style
+
+    def style_block(self, rows, cols):
+        """rows × cols の書式。どれも標準なら None。"""
+        block = [[self.style(r, c) for c in cols] for r in rows] if self.has_styles(cols) else None
+        return block if block and any(style != PLAIN for line in block for style in line) else None
+
+    def has_styles(self, cols=None):
+        columns = self.columns if cols is None else [self.columns[c] for c in cols if c < len(self.columns)]
+        return any(column.styles or column.style != PLAIN for column in columns)
 
     def content(self, row, col):
         """数式のセルなら Formula、そうでなければ値。"""
@@ -378,6 +399,66 @@ class SetCells:
         return [Change("cells", sheet.id, (self.r0, self.r0 + len(block) - 1), (self.c0, self.c0 + len(block[0]) - 1))]
 
 
+class _StyleCommand:
+    """列ごとの書式を写しておいて、元に戻す。"""
+
+    def do(self, book):
+        sheet = book.sheet(self.sheet_id)
+        cols = self._prepare(sheet)
+        self._old = {c: (sheet.columns[c].style, dict(sheet.columns[c].styles)) for c in cols}
+        self._apply(sheet)
+        return [Change("styles", self.sheet_id)]
+
+    def undo(self, book):
+        sheet = book.sheet(self.sheet_id)
+        for c, (style, styles) in self._old.items():
+            sheet.columns[c].style, sheet.columns[c].styles = style, styles
+        return [Change("styles", self.sheet_id)]
+
+
+class ChangeStyles(_StyleCommand):
+    """範囲の書式の一部を変える。rects は (r0, c0, r1, c1) の並びで、r1 が None なら列全体。changes は {項目: 値}。"""
+
+    def __init__(self, sheet_id, rects, changes, text="書式"):
+        self.sheet_id, self.rects, self.changes, self.text = sheet_id, rects, changes, text
+
+    def _prepare(self, sheet):
+        for _r0, _c0, r1, c1 in self.rects:
+            sheet.ensure_size(0 if r1 is None else r1 + 1, c1 + 1)
+        return sorted({c for _r0, c0, _r1, c1 in self.rects for c in range(c0, c1 + 1)})
+
+    def _apply(self, sheet):
+        for r0, c0, r1, c1 in self.rects:
+            for column in sheet.columns[c0:c1 + 1]:
+                if r1 is None:
+                    column.style = column.style._replace(**self.changes)
+                    column.styles = {i: style._replace(**self.changes) for i, style in column.styles.items()}
+                else:
+                    for row_id in sheet.row_ids[r0:r1 + 1]:
+                        column.styles[row_id] = column.styles.get(row_id, column.style)._replace(**self.changes)
+                column.styles = {i: style for i, style in column.styles.items() if style != column.style}
+
+
+class PutStyles(_StyleCommand):
+    """(r0, c0) から、書式の範囲を置く。"""
+
+    def __init__(self, sheet_id, r0, c0, block, text="書式"):
+        self.sheet_id, self.r0, self.c0, self.block, self.text = sheet_id, r0, c0, block, text
+
+    def _prepare(self, sheet):
+        sheet.ensure_size(self.r0 + len(self.block), self.c0 + len(self.block[0]))
+        return range(self.c0, self.c0 + len(self.block[0]))
+
+    def _apply(self, sheet):
+        ids = sheet.row_ids[self.r0:self.r0 + len(self.block)]
+        for offset, column in enumerate(sheet.columns[self.c0:self.c0 + len(self.block[0])]):
+            for row_id, line in zip(ids, self.block):
+                if line[offset] == column.style:
+                    column.styles.pop(row_id, None)
+                else:
+                    column.styles[row_id] = line[offset]
+
+
 class MoveCells:
     """切り取って貼り付ける。動かした数式は同じ番地を指し続け、動かしたセルを指す数式は新しい場所を指す(Excel と同じ)。"""
 
@@ -560,6 +641,30 @@ def _shift_references(book, sheet_id, axis, at, count):
         return tuple(here)
 
     return book.move_references(sheet_id, move, place)
+
+
+class SortRows:
+    """r0 行目からの行を、order(元の行の番号の並び)の順に入れ替える。行の id・数式・書式も一緒に動く。"""
+
+    def __init__(self, sheet_id, r0, order, text="並べ替え"):
+        self.sheet_id, self.r0, self.order, self.text = sheet_id, r0, order, text
+
+    def do(self, book):
+        return self._put(book, [row - self.r0 for row in self.order])
+
+    def undo(self, book):
+        back = [0] * len(self.order)
+        for new, row in enumerate(self.order):
+            back[row - self.r0] = new
+        return self._put(book, back)
+
+    def _put(self, book, order):
+        sheet, r0 = book.sheet(self.sheet_id), self.r0
+        end = r0 + len(order)
+        for values in [sheet.row_ids] + [column.cells for column in sheet.columns]:
+            old = values[r0:end]
+            values[r0:end] = [old[i] for i in order]
+        return [Change("rows", sheet.id, (r0, None))]
 
 
 class InsertColumns:
