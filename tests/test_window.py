@@ -131,7 +131,7 @@ def test_select_column_and_row_with_space(make):
     assert w.grid.is_whole_columns() and w._column_groups() == [(0, 2)]
     w.grid.set_active(1, 1)
     press(w, K.Key_Space, M.ShiftModifier)
-    assert w.grid.is_whole_rows() and w._row_span() == (1, 1)
+    assert w.grid.is_whole_rows() and w._row_span() == (1, 1, 1)
 
 
 def test_mouse_drag_keeps_the_start_as_active_cell(make):
@@ -586,7 +586,7 @@ def test_buttons_have_icons_that_follow_the_theme(make, monkeypatch):
     from data_sheet.buttons import IconButton
     w = make()
     buttons = w.findChildren(IconButton)
-    assert len(buttons) == 21 and all(not b.icon().isNull() for b in buttons)
+    assert len(buttons) == 22 and all(not b.icon().isNull() for b in buttons)
 
     def pixels(button):
         return button.icon().pixmap(button.iconSize()).toImage()

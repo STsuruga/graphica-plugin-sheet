@@ -3,6 +3,7 @@
 QTableView と QAbstractTableModel なので、描くのは見えているセルだけ。編集はすべて host(ウィンドウ)に頼む。
 """
 import datetime as dt
+from bisect import bisect_left
 
 from graphica.plugin import ui
 from PySide6.QtCore import (
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from . import ranges
 from .address import column_letters
+from .buttons import mix, paint_icon
 from .formula_edit import FormulaInput
 from .styles import PLAIN, formatted
 from .values import CellError, edit_text, is_number
@@ -174,6 +176,8 @@ class FrozenHeader(QHeaderView):
         if self.offset():
             for section in range(self.frozen):
                 start, size = self.sectionPosition(section), self.sectionSize(section)
+                if not size:
+                    continue
                 rect = QRect(start, 0, size, area.height()) if horizontal else QRect(0, start, area.width(), size)
                 painter.save()
                 painter.setClipRect(rect)
@@ -259,6 +263,8 @@ class ColumnHeader(FrozenHeader):
 
     nameEdited = Signal(int, str)
     columnsDropped = Signal(int, int, int)  # 先頭の列, 列の数, 入れる位置
+    filterRequested = Signal(int)           # フィルターのボタン
+    _BUTTON = 18  # フィルターのボタンの大きさ(px)
     _HANDLE = 5  # 幅を変える境目として扱う幅(px)
 
     def __init__(self, parent=None):
@@ -270,6 +276,25 @@ class ColumnHeader(FrozenHeader):
         self._editor = None
         self._drag = None      # (先頭の列, 列の数, 押した x)
         self._drop_at = None
+        self.filters = {}      # {フィルターのボタンを出す列: 条件があるか}
+        self._over_button = False
+
+    def set_filters(self, filters):
+        if filters != self.filters:
+            self.filters = filters
+            self.viewport().update()
+
+    def button_rect(self, section):
+        """名前の欄の右端に置く、フィルターのボタン。"""
+        return self._button_in(QRect(self.sectionViewportPosition(section), 0, self.sectionSize(section), self.height()))
+
+    def _button_in(self, rect):
+        half = rect.height() // 2
+        return QRect(rect.right() - self._BUTTON - 2, half + (half - self._BUTTON) // 2, self._BUTTON, self._BUTTON)
+
+    def _button_at(self, position):
+        section = self.logicalIndexAt(position)
+        return section if section in self.filters and self.button_rect(section).contains(position) else None
 
     def sizeHint(self):
         return QSize(super().sizeHint().width(), self.fontMetrics().height() * 2 + 14)
@@ -292,10 +317,19 @@ class ColumnHeader(FrozenHeader):
         painter.setPen(QColor(ui.theme_color("accent_fg" if chosen else "text_muted")))
         painter.drawText(rect.adjusted(4, 0, -4, -half), Qt.AlignmentFlag.AlignCenter, column_letters(logical))
         name = self.model().sheet.column_name(logical)
+        room = self._BUTTON + 4 if logical in self.filters else 0
         if name:
             painter.setPen(QColor(ui.theme_color("text_primary")))
-            text = self.fontMetrics().elidedText(name.replace("\n", " "), Qt.TextElideMode.ElideRight, rect.width() - 10)
-            painter.drawText(rect.adjusted(4, half, -4, 0), Qt.AlignmentFlag.AlignCenter, text)
+            text = self.fontMetrics().elidedText(name.replace("\n", " "), Qt.TextElideMode.ElideRight, rect.width() - 10 - room)
+            painter.drawText(rect.adjusted(4, half, -4 - room, 0), Qt.AlignmentFlag.AlignCenter, text)
+        if room:
+            on, button = self.filters[logical], self._button_in(rect)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(mix("accent", "surface", 0.24) if on else mix("text_secondary", "surface", 0.16)))
+            painter.drawRoundedRect(button, 4, 4)
+            paint_icon(painter, button.adjusted(2, 2, -2, -2), "filter" if on else "chevron-down",
+                       ui.theme_color("accent_fg" if on else "text_secondary"))
         painter.restore()
 
     def paintEvent(self, event):
@@ -375,6 +409,8 @@ class ColumnHeader(FrozenHeader):
         return super().eventFilter(watched, event)
 
     def mouseDoubleClickEvent(self, event):
+        if self._button_at(event.position().toPoint()) is not None:
+            return
         x = event.position().toPoint().x()
         if event.button() == Qt.MouseButton.LeftButton and not self._on_handle(x):
             self._drag = None
@@ -385,6 +421,10 @@ class ColumnHeader(FrozenHeader):
     # 列のドラッグ
 
     def mousePressEvent(self, event):
+        section = self._button_at(event.position().toPoint()) if event.button() == Qt.MouseButton.LeftButton else None
+        if section is not None:
+            self.filterRequested.emit(section)
+            return
         x = event.position().toPoint().x()
         if (event.button() == Qt.MouseButton.LeftButton and event.modifiers() == Qt.KeyboardModifier.NoModifier
                 and not self._on_handle(x)):
@@ -396,7 +436,15 @@ class ColumnHeader(FrozenHeader):
 
     def mouseMoveEvent(self, event):
         if self._drag is None:
-            super().mouseMoveEvent(event)
+            over = not event.buttons() and self._button_at(event.position().toPoint()) is not None
+            if over != self._over_button:
+                self._over_button = over
+                if over:
+                    self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+                else:
+                    self.viewport().unsetCursor()
+            if not over:
+                super().mouseMoveEvent(event)
             return
         x = event.position().toPoint().x()
         if self._drop_at is None and abs(x - self._drag[2]) < QApplication.startDragDistance():
@@ -512,6 +560,7 @@ class GridView(QTableView):
     fillDownRequested = Signal()                   # つまみのダブルクリック
     formulaInputChanged = Signal()                 # 数式の欄に入ったか、出た
     cellTyping = Signal(str)                       # セルの中で打っている文字
+    filterKeyPressed = Signal(int)                 # Alt+↓(アクティブセルの列)
 
     _HANDLE = 7       # 右下のつまみの大きさ(px)
     _HANDLE_GRAB = 6  # つまみの中心から、つかめる距離(px)
@@ -531,6 +580,7 @@ class GridView(QTableView):
         self._fill_timer.timeout.connect(self._scroll_fill)
         self.setMouseTracking(True)  # つまみの上でカーソルの形を変える
         self._wanted_frozen = (0, 0)
+        self._hidden = []  # 隠している行。昇順
         self.setHorizontalHeader(ColumnHeader(self))
         self.setVerticalHeader(FrozenHeader(Qt.Orientation.Vertical, self))
         self.verticalHeader().setSectionsClickable(True)
@@ -601,13 +651,14 @@ class GridView(QTableView):
         self.selectionModel().setCurrentIndex(self.model().index(row, col), _Select.ClearAndSelect)
 
     def select_range(self, r0, c0, r1, c1, active=None):
-        """active(既定は左上)を起点に選ぶ。"""
+        """active(既定は左上の見えているセル)を起点に選ぶ。"""
         self.model().grow_to(r1 + 1, c1 + 1)
-        self._set_current_quietly(self.model().index(*(active or (r0, c0))))
-        self._select_rect(r0, c0, r1, c1)
         row, col = active or (r0, c0)
+        shown = self.shown_row(row)
+        self._set_current_quietly(self.model().index(shown, col))
+        self._select_rect(r0, c0, r1, c1)
         self._extent = (r1 if row == r0 else r0, c1 if col == c0 else c0)
-        self.scrollTo(self.model().index(*(active or (r0, c0))))
+        self.scrollTo(self.model().index(shown, col))
 
     def select_columns(self, first, count):
         self.select_range(0, first, self.model().rowCount() - 1, first + count - 1)
@@ -692,6 +743,8 @@ class GridView(QTableView):
         line, state = QColor.fromRgba(hint & 0xFFFFFFFF), option.state
         model, chosen, delegate = self.model(), self.selectionModel(), self.itemDelegate()
         for row in rows:
+            if self.isRowHidden(row):
+                continue
             for col in cols:
                 index = model.index(row, col)
                 option.rect = rect = self._place((row, col, row, col))
@@ -728,6 +781,65 @@ class GridView(QTableView):
         if self._fill_target is not None:
             painter.setPen(QPen(accent, 2, Qt.PenStyle.DashLine))
             painter.drawRect(self._place(self._fill_target).adjusted(0, 0, -1, -1))
+
+    # フィルターで隠した行
+
+    def set_hidden(self, rows):
+        """rows(昇順)だけを隠す。"""
+        side = self.verticalHeader()
+        if rows == self._hidden and side.hiddenSectionCount() == len(rows):
+            return
+        wanted, changed = set(rows), set(rows).union(self._hidden)
+        if side.hiddenSectionCount() != len(self._hidden):  # シートを替えたあとなど、控えと違うとき
+            changed = range(side.count())
+        side.blockSignals(True)  # 1行ごとに並べ直させない
+        for row in changed:
+            if row < side.count() and side.isSectionHidden(row) != (row in wanted):
+                side.setSectionHidden(row, row in wanted)
+        side.blockSignals(False)
+        self._hidden = list(rows)
+        self.updateGeometries()
+        self.fit_frozen()
+        self.viewport().update()
+        side.viewport().update()
+
+    def shown_row(self, row, step=1):
+        """row か、隠れていれば step の向きで最初の見えている行。その向きに無ければ逆の向き。"""
+        if self._hidden:
+            for direction in (step, -step):
+                found = row
+                while 0 <= found < self.model().rowCount() and self.isRowHidden(found):
+                    found += direction
+                if 0 <= found < self.model().rowCount():
+                    return found
+        return row
+
+    def leave_hidden_row(self):
+        """アクティブセルが隠れた行にあれば、見えている行へ移す。範囲を選んでいれば、選択はそのままにする。"""
+        row, col = self.active()
+        if self._hidden and self.isRowHidden(row):
+            rects = self.rects()
+            if rects == [(row, col, row, col)]:
+                self.set_active(self.shown_row(row), col)
+            else:
+                self._set_current_quietly(self.model().index(self.shown_row(row), col))
+
+    def step_row(self, row, step):
+        """見えている行だけを数えて step 行動いた先。端で止まる。"""
+        if not self._hidden:
+            return max(row + step, 0)
+        direction = 1 if step > 0 else -1
+        for _ in range(abs(step)):
+            following = row + direction
+            while self.isRowHidden(following) and following >= 0:
+                following += direction
+            if following < 0:
+                break
+            row = following
+        return row
+
+    def _shown_before(self, row):
+        return row - bisect_left(self._hidden, row)
 
     # 固定した行と列。同じ表の中で、先頭の行と列の位置だけを読み替える
 
@@ -833,7 +945,7 @@ class GridView(QTableView):
         if index.row() < side.frozen:
             down.setValue(y)
         else:
-            down.setValue(min(down.value(), index.row() - side.frozen))
+            down.setValue(min(down.value(), self._shown_before(index.row()) - self._shown_before(side.frozen)))
 
     def scrollContentsBy(self, dx, dy):
         super().scrollContentsBy(dx, dy)
@@ -877,7 +989,7 @@ class GridView(QTableView):
         if self._formula_input is None or not self._formula_input.can_point():
             return False
         start, end = self._point or (self.active(), self.active())
-        end = (max(end[0] + d_row, 0), max(end[1] + d_col, 0))
+        end = (self.step_row(end[0], d_row), max(end[1] + d_col, 0))
         self.model().grow_to(end[0] + 1, end[1] + 1)
         self._point_to(start if extending else end, end)
         self.scrollTo(self.model().index(*end))
@@ -902,6 +1014,7 @@ class GridView(QTableView):
 
     def _rect_on_screen(self, rect):
         r0, c0, r1, c1 = rect
+        r0, r1 = self.shown_row(r0), self.shown_row(r1, -1)  # 隠れている行の visualRect は空
         model = self.model()
         return self.visualRect(model.index(r0, c0)).united(self.visualRect(model.index(r1, c1)))
 
@@ -909,15 +1022,20 @@ class GridView(QTableView):
 
     def move_active(self, d_row, d_col):
         row, col = self.active()
-        self.set_active(max(row + d_row, 0), max(col + d_col, 0))
+        self.set_active(self.step_row(row, d_row), max(col + d_col, 0))
 
     def _arrow_target(self, d_row, d_col, to_edge, extending):
         """広げるときは、アクティブセルの行・列の上でデータの端を探す(Excel と同じ)。"""
         active_row, active_col = self.active()
         row, col = self.extent() if extending else (active_row, active_col)
         if not to_edge:
-            return max(row + d_row, 0), max(col + d_col, 0)
+            return self.step_row(row, d_row), max(col + d_col, 0)
         sheet = self.model().sheet
+        if d_row and self._hidden:
+            rows = [r for r in range(self.model().rowCount()) if not self.isRowHidden(r)]
+            at = ranges.data_edge(lambda i: sheet.cell(rows[i], active_col) is not None,
+                                  bisect_left(rows, self.shown_row(row)), d_row, len(rows) - 1)
+            return rows[at], col
         if d_row:
             return ranges.data_edge(lambda r: sheet.cell(r, active_col) is not None, row, d_row,
                                     self.model().rowCount() - 1), col
@@ -930,6 +1048,9 @@ class GridView(QTableView):
         ctrl = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
         shift = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
         if modifiers & Qt.KeyboardModifier.AltModifier:
+            if key == Qt.Key.Key_Down:
+                self.filterKeyPressed.emit(self.active()[1])
+                return
             super().keyPressEvent(event)
             return
         if self._fill is not None:
@@ -971,17 +1092,17 @@ class GridView(QTableView):
         row, col = self.extent() if shift else self.active()
         sheet = self.model().sheet
         if key == Qt.Key.Key_Home:
-            return (0, 0) if ctrl else (row, 0)
+            return (self.shown_row(0), 0) if ctrl else (row, 0)
         if key == Qt.Key.Key_End:
             if ctrl:
-                return max(sheet.used_rows() - 1, 0), max(sheet.used_columns() - 1, 0)
+                return self.shown_row(max(sheet.used_rows() - 1, 0), -1), max(sheet.used_columns() - 1, 0)
             filled = [c for c in range(sheet.column_count) if sheet.cell(row, c) is not None]
             return row, max(filled, default=col)
         if key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown) and not ctrl:
             side = self.verticalHeader()
             page = max((self.viewport().height() - side.frozen_size()) // side.defaultSectionSize() - 1, 1)
-            moved = row + (page if key == Qt.Key.Key_PageDown else -page)
-            return min(max(moved, 0), self.model().rowCount() - 1), col
+            moved = self.step_row(row, page if key == Qt.Key.Key_PageDown else -page)
+            return min(moved, self.model().rowCount() - 1), col
         return None
 
     def focusNextPrevChild(self, _forward):
@@ -1015,7 +1136,8 @@ class GridView(QTableView):
         rects = self.rects()
         if len(rects) != 1 or self.is_whole_columns() or self.is_whole_rows():
             return None
-        return rects[0][2:]
+        r0, _c0, r1, c1 = rects[0]
+        return max(self.shown_row(r1, -1), r0), c1
 
     def handle_point(self):
         """画面に見えている、つまみの中心。"""

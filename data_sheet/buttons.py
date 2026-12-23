@@ -1,5 +1,6 @@
 """アイコン付きのボタン。アイコンの色はテーマに追従する。"""
 import os
+from functools import lru_cache
 
 from graphica.plugin import ui
 from PySide6.QtCore import QByteArray, QEvent, QRectF, QSize, Qt
@@ -12,10 +13,18 @@ _SIZE = 16
 _GAP = 5  # アイコンと文字の間。Qt の既定では詰まりすぎるので、絵の右に余白を持たせる
 
 
-def load_icon(name, color):
+@lru_cache(maxsize=100)
+def _renderer(name, color):
     with open(os.path.join(_ICONS_DIR, f"{name}.svg"), encoding="utf-8") as f:
-        renderer = QSvgRenderer(QByteArray(f.read().replace("currentColor", color).encode("utf-8")))
-    icon = QIcon()
+        return QSvgRenderer(QByteArray(f.read().replace("currentColor", color).encode("utf-8")))
+
+
+def paint_icon(painter, rect, name, color):
+    _renderer(name, color).render(painter, QRectF(rect))
+
+
+def load_icon(name, color):
+    renderer, icon = _renderer(name, color), QIcon()
     for scale in (1, 1.25, 1.5, 2, 3):  # 画面の拡大率ごとに描き、にじませない
         side = round(_SIZE * scale)
         pixmap = QPixmap(round((_SIZE + _GAP) * scale), side)

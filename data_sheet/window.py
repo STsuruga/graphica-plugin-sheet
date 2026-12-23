@@ -3,6 +3,7 @@ import logging
 import os
 import time
 from bisect import bisect_left, bisect_right
+from dataclasses import replace
 
 from graphica.plugin import ui
 from PySide6.QtCore import QPoint, Qt, QTimer
@@ -12,10 +13,11 @@ from PySide6.QtWidgets import (
     QTabBar, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import arrange, exchange, fileio, frames, links, ranges, storage
+from . import arrange, exchange, fileio, filters, frames, links, ranges, storage
 from .address import cell_label, column_letters, range_label
 from .buttons import IconButton, mix
 from .dialogs import DatasetsDialog, ExportDialog, LinksDialog, PlotDialog, SeriesDialog, SortDialog, TextOptionsDialog
+from .filter_popup import FilterPopup
 from .find_bar import FindBar
 from .formula import Formula, FormulaSyntaxError, looks_like_formula
 from .formula_edit import FormulaBar
@@ -36,6 +38,7 @@ _READ_FILTER = "表のファイル (*.csv *.txt *.tsv *.dat *.xlsx *.xlsm *.xls)
 _STATISTICS_DELAY_MS = 60
 _FIND_DELAY_MS = 200
 _MAX_FIND_WAIT_MS = 1500
+_REOPEN_SECONDS = 0.3  # ボタンを押して小窓が閉じた直後の、同じ押下では開き直さない
 
 
 class _FormulaText(str):
@@ -163,6 +166,9 @@ class SheetWindow(QWidget):
         header = self.grid.horizontalHeader()
         header.nameEdited.connect(lambda col, name: self.run(SetNames(self.sheet.id, {col: name})))
         header.columnsDropped.connect(self.move_columns)
+        header.filterRequested.connect(self.open_filter)
+        self.grid.filterKeyPressed.connect(self.open_filter)
+        self._filter_popup = None
         header.sectionResized.connect(self._width_changed)
         for widget, slot in ((self.grid, self._cell_menu), (header, self._column_menu),
                              (self.grid.verticalHeader(), self._row_menu)):
@@ -188,7 +194,7 @@ class SheetWindow(QWidget):
         self.add_button.setText("+")
         self.add_button.setToolTip("シートを追加")
         self.add_button.clicked.connect(self.add_sheet)
-        self.address_label, self.statistics_label = QLabel(), QLabel()
+        self.address_label, self.statistics_label, self.filter_label = QLabel(), QLabel(), QLabel()
         self.statistics_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
         self._build_actions()
@@ -207,6 +213,8 @@ class SheetWindow(QWidget):
         bottom.addWidget(self.tabs)
         bottom.addWidget(self.add_button)
         bottom.addStretch(1)
+        bottom.addWidget(self.filter_label)
+        bottom.addSpacing(16)
         bottom.addWidget(self.address_label)
         bottom.addSpacing(16)
         bottom.addWidget(self.statistics_label)
@@ -292,6 +300,10 @@ class SheetWindow(QWidget):
                 ("sort_up", "昇順で並べ替え", lambda: self.sort(False), None),
                 ("sort_down", "降順で並べ替え", lambda: self.sort(True), None),
                 ("sort", "並べ替え...", self.sort_with_options, None),
+                None,
+                ("filter", "フィルター", self.toggle_filter, "Ctrl+Shift+L"),
+                ("filter_clear", "フィルターの条件をクリア", self.clear_filter, None),
+                ("filter_again", "フィルターを再適用", self.reapply_filter, "Ctrl+Alt+L"),
             )),
             ("表示", (
                 ("freeze_row", "先頭行の固定", lambda: self.freeze(1, 0), None),
@@ -319,6 +331,7 @@ class SheetWindow(QWidget):
                 action.triggered.connect(lambda _checked=False, run=slot: run())
                 menu.addAction(action)
                 self.actions_by_name[name] = action
+        self.actions_by_name["filter"].setCheckable(True)
         self.actions_by_name["redo"].setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
         self.actions_by_name["insert"].setShortcuts([QKeySequence("Ctrl++"), QKeySequence("Ctrl+Shift++"),
                                                      QKeySequence("Ctrl+Shift+;")])
@@ -339,6 +352,8 @@ class SheetWindow(QWidget):
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # 押した後も、表のキー操作を続けられるようにする
             self.header_bar.optional_row.addWidget(button)
         self.header_bar.row.addWidget(self.header_bar.optional)
+        self.filter_button = IconButton("", "filter", self.toggle_filter, tool_tip="フィルター(Ctrl+Shift+L)")
+        self.header_bar.row.addWidget(self.filter_button)
         self.header_bar.row.addWidget(IconButton("", "search", self.open_find, tool_tip="検索(Ctrl+F)、置換(Ctrl+H)"))
         self.header_bar.row.addStretch(1)
         self.header_bar.row.addWidget(IconButton("プロット", "chart-line", self.plot_selection, role="primary",
@@ -357,7 +372,7 @@ class SheetWindow(QWidget):
     def _cell_menu(self, position):
         self._popup(("plot", None, "cut", "copy", "copy_names", "paste", "paste_values", "clear", None, "fill_down", "series", None,
                      "rows_above", "rows_below", "columns_left", "columns_right", None, "delete_rows", "delete_columns",
-                     None, "sort_up", "sort_down", None, "format", "row_to_names"), self.grid.viewport().mapToGlobal(position))
+                     None, "sort_up", "sort_down", "filter", None, "format", "row_to_names"), self.grid.viewport().mapToGlobal(position))
 
     def _column_menu(self, position):
         header = self.grid.horizontalHeader()
@@ -365,8 +380,8 @@ class SheetWindow(QWidget):
         if section >= 0 and self.grid.whole_column_block(section) is None:
             self.grid.select_columns(section, 1)
         self._popup(("plot", None, "rename_column", None, "columns_left", "columns_right", "delete_columns", None,
-                     "column_left", "column_right", None, "sort_up", "sort_down", None, "format", None, "cut", "copy", "copy_names", "paste", "paste_values",
-                     "clear"),
+                     "column_left", "column_right", None, "sort_up", "sort_down", "filter", None, "format", None, "cut", "copy",
+                     "copy_names", "paste", "paste_values", "clear"),
                     header.viewport().mapToGlobal(position))
 
     def _row_menu(self, position):
@@ -431,6 +446,7 @@ class SheetWindow(QWidget):
             self._show_active_sheet()
         else:
             self.model.refresh()
+            self._show_filter()
             if self.find_bar.isVisible():
                 self._find_timer.start()
             if "columns" in kinds:
@@ -460,7 +476,7 @@ class SheetWindow(QWidget):
         stale = self.manager.stale_results()
         self.stale_bar.set_text(
             "、".join(f"「{ds.name}」のフィットなど {count} 件" for ds, count in stale)
-            + "は、編集前の値で計算した結果です。" if stale else None)
+            + "は、編集や絞り込みの前の値で計算した結果です。" if stale else None)
 
     def _take_conflict(self):
         conflicts = self.manager.conflicts()
@@ -497,6 +513,7 @@ class SheetWindow(QWidget):
         if self.model.sheet is not sheet:
             self._remember_view()
             self.model.set_sheet(sheet)
+            self._show_filter()
             self._find_rects = None
             self.find_bar.set_scope("")
             self._apply_column_widths()
@@ -509,6 +526,7 @@ class SheetWindow(QWidget):
             self.grid.verticalScrollBar().setValue(scroll[1])
         else:
             self.model.refresh()
+            self._show_filter()
         if not self.grid.currentIndex().isValid():
             self.grid.set_active(0, 0)
         if self.find_bar.isVisible():
@@ -599,7 +617,8 @@ class SheetWindow(QWidget):
         values = []
         for col, spans in cells.items():
             for start, end in spans:
-                values.extend(sheet.columns[col].cells[start:end])
+                column = sheet.columns[col].cells
+                values.extend([column[r] for r in sheet.shown_rows(start, end - 1)] if sheet.hidden else column[start:end])
         filled, numbers, total, mean = ranges.statistics(values)
         self.address_label.setText(self._selection_text())
         parts = []
@@ -625,12 +644,12 @@ class SheetWindow(QWidget):
         return merged
 
     def _row_span(self):
-        """選択の行 (最初の行, 行の数)。列全体の選択なら、アクティブセルの1行。"""
+        """選択の行 (最初の行, 見えている行の数, 最後の行)。列全体の選択なら、アクティブセルの1行。"""
         if self.grid.is_whole_columns():
-            return self.grid.active()[0], 1
+            return self.grid.active()[0], 1, self.grid.active()[0]
         rects = self.grid.rects()
         first, last = min(r[0] for r in rects), max(r[2] for r in rects)
-        return first, last - first + 1
+        return first, max(len(self.sheet.shown_rows(first, last)), 1), last
 
     def _column_groups(self):
         """選択の列を、ひと続きごとの (先頭, 数) にする。行全体の選択なら、アクティブセルの1列。"""
@@ -695,8 +714,9 @@ class SheetWindow(QWidget):
         sheet, commands = self.sheet, []
         for r0, c0, r1, c1 in self.grid.rects():
             r1, c1 = min(r1, sheet.row_count - 1), min(c1, sheet.column_count - 1)
-            if r1 >= r0 and c1 >= c0 and any(v is not None for c in sheet.columns[c0:c1 + 1] for v in c.cells[r0:r1 + 1]):
-                commands.append(SetCells(sheet.id, r0, c0, [[None] * (c1 - c0 + 1) for _ in range(r1 - r0 + 1)]))
+            for start, count in ranges.runs(sheet.shown_rows(r0, r1)) if c1 >= c0 else ():
+                if any(v is not None for c in sheet.columns[c0:c1 + 1] for v in c.cells[start:start + count]):
+                    commands.append(SetCells(sheet.id, start, c0, [[None] * (c1 - c0 + 1) for _ in range(count)]))
         if commands:
             self.run(Group(commands, "クリア"))
 
@@ -710,9 +730,10 @@ class SheetWindow(QWidget):
             r1 = max(sheet.used_rows(cols), 1) - 1
         if self.grid.is_whole_rows():
             cols = list(range(max(sheet.used_columns(), 1)))
-        values = [[sheet.cell(r, c) for c in cols] for r in range(r0, r1 + 1)]
-        contents = [[sheet.content(r, c) for c in cols] for r in range(r0, r1 + 1)]
-        styles = sheet.style_block(range(r0, r1 + 1), cols)
+        rows = range(r0, r1 + 1) if cut else sheet.shown_rows(r0, r1)  # 切り取りは、隠れている行も一緒に動かす
+        values = [[sheet.cell(r, c) for c in cols] for r in rows]
+        contents = [[sheet.content(r, c) for c in cols] for r in rows]
+        styles = sheet.style_block(rows, cols)
         if names:
             head = [sheet.column_name(c) or f"{column_letters(c)}列" for c in cols]
             values.insert(0, head)
@@ -739,12 +760,15 @@ class SheetWindow(QWidget):
             return
         rects = self.grid.rects()
         r0, c0, r1, c1 = rects[0] if len(rects) == 1 else (*self.grid.active(), *self.grid.active())
-        block = self._read_pasted(block, r0, c0)
+        room = len(self.sheet.shown_rows(r0, r1))
         styles = clip["styles"] or [[PLAIN] * len(block[0])] * len(block) if own and not values_only else None
         whole = clip["column_styles"] if styles and r0 == 0 else None  # 列全体を、列の先頭に貼り付ける
         if cut is None and not self.grid.is_whole_columns() and not self.grid.is_whole_rows():
-            block = ranges.tile(block, r1 - r0 + 1, c1 - c0 + 1)
-            styles = styles and ranges.tile(styles, r1 - r0 + 1, c1 - c0 + 1)
+            block = ranges.tile(block, room, c1 - c0 + 1) if room else block
+            styles = styles and room and ranges.tile(styles, room, c1 - c0 + 1)
+        # フィルターで隠れている行には貼り付けない(見えないまま値が変わるのを防ぐ)
+        rows = self.sheet.shown_from(r0, len(block)) if cut is None else range(r0, r0 + len(block))
+        block = self._read_pasted(block, rows, c0)
         if cut is not None and self.book.sheet(cut[0]) is not None:
             self._clip["cut"] = None  # 切り取りを貼り付けるのは1回だけ
             command = MoveCells(cut, (self.sheet.id, r0, c0))
@@ -760,11 +784,18 @@ class SheetWindow(QWidget):
                 command = Group([command, SetCells(self.sheet.id, r0, c0, block)], command.text)
             self.run(command)
         else:
-            self.run(Group([SetCells(self.sheet.id, r0, c0, block), *self._style_commands(r0, c0, styles, whole)],
-                           "貼り付け"))
-        self.grid.select_range(r0, c0, r0 + len(block) - 1, c0 + len(block[0]) - 1)
+            self.run(Group([*self._put(rows, c0, block), *self._style_commands(r0, c0, styles, whole, rows)], "貼り付け"))
+        self.grid.select_range(r0, c0, rows[-1], c0 + len(block[0]) - 1)
 
-    def _read_pasted(self, block, r0, c0):
+    def _put(self, rows, c0, block):
+        """block の各行を rows の行に入れるコマンド。続いている行ごとに1つ。"""
+        commands, done = [], 0
+        for start, count in ranges.runs(rows):
+            commands.append(SetCells(self.sheet.id, start, c0, block[done:done + count]))
+            done += count
+        return commands
+
+    def _read_pasted(self, block, rows, c0):
         """ほかから貼り付けた「=…」を、貼り付け先のセルの数式として読む。読めないものは文字のまま入れる。"""
         read = {}
 
@@ -777,7 +808,7 @@ class SheetWindow(QWidget):
                 read.setdefault("bad", str(value))
                 return str(value)
 
-        made = [[content(v, r0 + i, c0 + j) for j, v in enumerate(row)] for i, row in enumerate(block)]
+        made = [[content(v, rows[i], c0 + j) for j, v in enumerate(row)] for i, row in enumerate(block)]
         if read:
             self._notify(f"数式として読めない所は、文字として入れました: {read['bad']}")
         return made
@@ -790,28 +821,32 @@ class SheetWindow(QWidget):
         r0, r1, cols = selection
         if self.grid.is_whole_columns():
             r1 = max(self.sheet.used_rows() - 1, r0)
+        rows = list(self.sheet.shown_rows(r0, r1))
+        if not rows:
+            return
         if down:
-            source = r0 if r1 > r0 else r0 - 1
-            if source < 0:
+            source = rows.pop(0) if len(rows) > 1 else self.grid.step_row(rows[0], -1)
+            if source >= rows[0]:
                 return
-            first = source + 1
-            count = r1 - first + 1
-            commands = [SetCells(self.sheet.id, first, c, [[self.sheet.content(source, c)]] * count) for c in cols]
+            commands = [entry for c in cols for entry in self._put(rows, c, [[self.sheet.content(source, c)]] * len(rows))]
             for c in cols:
-                commands += self._style_commands(first, c, [[self.sheet.style(source, c)]] * count)
+                commands += self._style_commands(rows[0], c, [[self.sheet.style(source, c)]] * len(rows), rows=rows)
         else:
             source = cols[0] if len(cols) > 1 else cols[0] - 1
             if source < 0:
                 return
-            values = [[self.sheet.content(r, source)] for r in range(r0, r1 + 1)]
-            styles = [[self.sheet.style(r, source)] for r in range(r0, r1 + 1)]
-            commands = [SetCells(self.sheet.id, r0, c, values) for c in (cols[1:] or cols)]
+            values = [[self.sheet.content(r, source)] for r in rows]
+            styles = [[self.sheet.style(r, source)] for r in rows]
+            commands = [entry for c in (cols[1:] or cols) for entry in self._put(rows, c, values)]
             for c in cols[1:] or cols:
-                commands += self._style_commands(r0, c, styles)
+                commands += self._style_commands(r0, c, styles, rows=rows)
         self.run(Group(commands, "下方向へコピー" if down else "右方向へコピー"))
 
-    def _style_commands(self, r0, c0, block, columns=None):
-        """書式を置くコマンド。block が None か、元も先も標準のままなら要らない。columns は列全体の書式。"""
+    def _style_commands(self, r0, c0, block, columns=None, rows=None):
+        """書式を置くコマンド。block が None か、元も先も標準のままなら要らない。columns は列全体の書式。
+
+        rows は block を置く行(既定は r0 から続けて)。
+        """
         if not block or not block[0]:
             return []
         if columns and (any(style != PLAIN for style in columns)
@@ -821,26 +856,33 @@ class SheetWindow(QWidget):
         if all(style == PLAIN for line in block for style in line) and \
                 not self.sheet.has_styles(range(c0, c0 + len(block[0]))):
             return []
-        return [PutStyles(self.sheet.id, r0, c0, block)]
+        commands, done = [], 0
+        for start, count in ranges.runs(rows or range(r0, r0 + len(block))):
+            commands.append(PutStyles(self.sheet.id, start, c0, block[done:done + count]))
+            done += count
+        return commands
 
     def _extended_styles(self, source, target):
         """ドラッグで埋める範囲の書式。元の範囲を繰り返す。"""
         r0, c0, r1, c1 = source
-        height, width = r1 - r0 + 1, c1 - c0 + 1
+        sources, rows = self.sheet.shown_rows(r0, r1), self.sheet.shown_rows(target[0], target[2])
+        width = c1 - c0 + 1
         if not self.sheet.has_styles(range(c0, c1 + 1)):
-            return [[PLAIN] * (target[3] - target[1] + 1)] * (target[2] - target[0] + 1)
-        return [[self.sheet.style(r0 + (r - r0) % height, c0 + (c - c0) % width)
-                 for c in range(target[1], target[3] + 1)] for r in range(target[0], target[2] + 1)]
+            return [[PLAIN] * (target[3] - target[1] + 1)] * len(rows)
+        shift = len(rows) if target[0] < r0 else 0  # 上へ延ばすときは、元の範囲の最後の行からさかのぼる
+        return [[self.sheet.style(sources[(i - shift) % len(sources)], c0 + (c - c0) % width)
+                 for c in range(target[1], target[3] + 1)] for i in range(len(rows))]
 
     def _extended(self, source, target, as_series):
-        """ドラッグの元の範囲から作った、埋める範囲の値。as_series が None なら、列(行)ごとに自動で決める。"""
+        """ドラッグの元の範囲から作った、埋める範囲の見えている行の値。as_series が None なら、列(行)ごとに自動で決める。"""
         r0, c0, r1, c1 = source
         t0, d0, t1, d1 = target
         sheet, vertical = self.sheet, (c0, c1) == (d0, d1)
         backward = t0 < r0 or d0 < c0
-        lines = [[sheet.content(r, c) for r in range(r0, r1 + 1)] for c in range(c0, c1 + 1)] if vertical else \
-            [[sheet.content(r, c) for c in range(c0, c1 + 1)] for r in range(r0, r1 + 1)]
-        count = t1 - t0 + 1 if vertical else d1 - d0 + 1
+        rows = sheet.shown_rows(r0, r1)
+        lines = [[sheet.content(r, c) for r in rows] for c in range(c0, c1 + 1)] if vertical else \
+            [[sheet.content(r, c) for c in range(c0, c1 + 1)] for r in rows]
+        count = len(sheet.shown_rows(t0, t1)) if vertical else d1 - d0 + 1
         made = []
         for values in lines:
             values = values[::-1] if backward else values
@@ -854,28 +896,32 @@ class SheetWindow(QWidget):
 
     def _fill_is_series(self, source):
         r0, c0, r1, c1 = source
-        return any(ranges.continues([self.sheet.content(r, c) for r in range(r0, r1 + 1)]) for c in range(c0, c1 + 1))
+        rows = self.sheet.shown_rows(r0, r1)
+        return any(ranges.continues([self.sheet.content(r, c) for r in rows]) for c in range(c0, c1 + 1))
 
     def _fill_preview(self, source, target, ctrl):
         """ドラッグ中に出す、端のセルに入る値。"""
         r0, c0, _r1, _c1 = source
         block = self._extended(source, target, self._drag_mode(source, ctrl))
-        first = target[0] < r0 or target[1] < c0
+        first, rows = target[0] < r0 or target[1] < c0, self.sheet.shown_rows(target[0], target[2])
+        if not rows:
+            return ""
         value = block[0][0] if first else block[-1][-1]
         if type(value) is Formula:
-            return self.book.text_of(value, *(target[:2] if first else target[2:]))
+            return self.book.text_of(value, *((rows[0], target[1]) if first else (rows[-1], target[3])))
         return display_text(value)
 
     def fill_drag(self, source, target, ctrl=False):
         self._run_fill(source, target, self._drag_mode(source, ctrl))
 
     def _run_fill(self, source, target, as_series):
-        if self.locked:
+        rows = self.sheet.shown_rows(target[0], target[2])
+        if self.locked or not rows:
             return
         block = self._extended(source, target, as_series)
         series = self._fill_is_series(source) if as_series is None else as_series
-        self.run(Group([SetCells(self.sheet.id, target[0], target[1], block),
-                        *self._style_commands(*target[:2], self._extended_styles(source, target))],
+        self.run(Group([*self._put(rows, target[1], block),
+                        *self._style_commands(*target[:2], self._extended_styles(source, target), rows=rows)],
                        "連続データ" if series else "コピー"))
         union = (min(source[0], target[0]), min(source[1], target[1]), max(source[2], target[2]),
                  max(source[3], target[3]))
@@ -941,14 +987,15 @@ class SheetWindow(QWidget):
             return
         values = dialog.values()
         block = [values] if dialog.is_horizontal() else [[v] for v in values]
-        self.run(SetCells(self.sheet.id, row, col, block, "連続データ"))
-        self.grid.select_range(row, col, row + len(block) - 1, col + len(block[0]) - 1)
+        rows = [row] if dialog.is_horizontal() else self.sheet.shown_from(row, len(block))
+        self.run(Group(self._put(rows, col, block), "連続データ"))
+        self.grid.select_range(row, col, rows[-1], col + len(block[0]) - 1)
 
     # 行と列
 
     def insert_rows(self, below):
-        first, count = self._row_span()
-        at = first + count if below else first
+        first, count, last = self._row_span()
+        at = last + 1 if below else first
         self.run(InsertRows(self.sheet.id, at, count))
         self.grid.select_range(at, 0, at + count - 1, self.model.columnCount() - 1)
 
@@ -982,15 +1029,9 @@ class SheetWindow(QWidget):
             self._notify("行を削除するには、行の番号を押して選んでください。")
             return
         rows = sorted({r for r0, _c0, r1, _c1 in self.grid.rects()
-                       for r in range(r0, min(r1 + 1, self.sheet.row_count))}, reverse=True)
-        commands = []
-        for row in rows:  # 下から、ひと続きをまとめて消す
-            if commands and commands[-1].at == row + 1:
-                commands[-1].at, commands[-1].count = row, commands[-1].count + 1
-            else:
-                commands.append(DeleteRows(self.sheet.id, row, 1))
-        if commands:
-            self.run(Group(commands, "行の削除"))
+                       for r in self.sheet.shown_rows(r0, min(r1, self.sheet.row_count - 1))})
+        if rows:
+            self.run(DeleteRows(self.sheet.id, runs=ranges.runs(rows)))
 
     def delete_columns(self):
         if self.grid.is_whole_rows():
@@ -998,6 +1039,10 @@ class SheetWindow(QWidget):
             return
         commands = [DeleteColumns(self.sheet.id, first, min(count, self.sheet.column_count - first))
                     for first, count in reversed(self._column_groups()) if first < self.sheet.column_count]
+        if commands and self.sheet.filter is not None:
+            left = filters.without_columns(self.sheet, [c for entry in commands for c in range(entry.at, entry.at + entry.count)])
+            if left is not self.sheet.filter:
+                commands.insert(0, filters.set_filter(self.sheet, left))
         if commands:
             self.run(Group(commands, "列の削除"))
 
@@ -1040,8 +1085,9 @@ class SheetWindow(QWidget):
     def _change_styles(self, text, **changes):
         whole_columns, whole_rows = self.grid.is_whole_columns(), self.grid.is_whole_rows()
         last = max(self.sheet.used_columns(), 1) - 1
-        rects = [(r0, c0, None if whole_columns else r1, min(c1, last) if whole_rows else c1)
-                 for r0, c0, r1, c1 in self.grid.rects()]
+        rects = [(start, c0, None if whole_columns else start + count - 1, min(c1, last) if whole_rows else c1)
+                 for r0, c0, r1, c1 in self.grid.rects()
+                 for start, count in ([(r0, 1)] if whole_columns else ranges.runs(self.sheet.shown_rows(r0, r1)))]
         self.run(ChangeStyles(self.sheet.id, rects, changes, text))
 
     def toggle_bold(self):
@@ -1075,11 +1121,11 @@ class SheetWindow(QWidget):
 
     # 並べ替え
 
-    def _sort_target(self):
-        """(範囲, 基準の列, 先頭が見出しか)。1つのセルか1列だけの選択なら、続いている表の全体に広げる。"""
+    def _table_target(self, verb):
+        """(範囲, アクティブセルの列, 先頭が見出しか)。1つのセルか1列だけの選択なら、続いている表の全体に広げる。"""
         rects, sheet = self.grid.rects(), self.sheet
         if len(rects) != 1:
-            self._notify("離れた範囲は並べ替えられません。続いた範囲を1つ選んでください。")
+            self._notify(f"離れた範囲は{verb}ません。続いた範囲を1つ選んでください。")
             return None
         r0, c0, r1, c1 = rects[0]
         row, col = self.grid.active()
@@ -1096,20 +1142,20 @@ class SheetWindow(QWidget):
             rect = (r0, c0, r1, c1)
         r0, c0, r1, c1 = rect
         if not any(sheet.cell(r, c) is not None for r in (r0, r1) for c in range(c0, c1 + 1)):
-            self._notify("並べ替えるデータの中のセルを選んでください。")
+            self._notify("データの中のセルを選んでください。")
             return None
         heading = arrange.has_heading(sheet, rect) or any(
             link.sheet_id == sheet.id and link.header_row == r0 for link in self.book.links)
         return rect, min(max(col, c0), c1), heading
 
     def sort(self, descending):
-        target = self._sort_target()
+        target = self._table_target("並べ替えられ")
         if target is not None:
             rect, col, heading = target
             self._run_sort(rect, [(col, descending)], heading)
 
     def sort_with_options(self):
-        target = self._sort_target()
+        target = self._table_target("並べ替えられ")
         if target is None:
             return
         rect, col, heading = target
@@ -1126,6 +1172,74 @@ class SheetWindow(QWidget):
         self._busy(self.run, command)
         if not self.locked:
             self._notify(f"{range_label(*rect)} を並べ替えました。")
+
+    # フィルター
+
+    def _show_filter(self):
+        """隠す行、見出しのボタン、行の数の表示を、今のシートに合わせる。"""
+        sheet, chosen = self.sheet, self.sheet.filter
+        hidden, cols = sheet.hidden_rows(), () if chosen is None else chosen.columns(sheet)
+        rows = chosen.rows(sheet) if hidden and chosen is not None else range(0)
+        self.grid.set_hidden(hidden)
+        self.grid.horizontalHeader().set_filters({c: sheet.columns[c].id in chosen.conditions for c in cols})
+        self.filter_button.set_on(chosen is not None)
+        self.actions_by_name["filter"].setChecked(chosen is not None)
+        for name in ("filter_clear", "filter_again"):
+            self.actions_by_name[name].setEnabled(chosen is not None and bool(chosen.conditions))
+        self.filter_label.setText(f"{len(rows):,} 行中 {len(rows) - len(hidden):,} 行を表示" if hidden else "")
+        self.grid.leave_hidden_row()
+
+    def _run_filter(self, chosen, text="フィルター"):
+        self._busy(self.run, filters.set_filter(self.sheet, chosen, text))
+
+    def toggle_filter(self):
+        """表の見出しにボタンを出す。もう出ていれば、全部の行を見せてボタンを消す。"""
+        if self.sheet.filter is not None:
+            self._run_filter(None, "フィルターの解除")
+            return
+        target = self._table_target("フィルターを使え")
+        if target is not None:
+            rect, _col, heading = target
+            r0, c0, _r1, c1 = rect
+            named = any(self.sheet.column_name(c) for c in range(c0, c1 + 1))
+            top = [self.sheet.cell(r0, c) for c in range(c0, c1 + 1)]
+            words = all(isinstance(value, str) for value in top if value is not None)
+            self._run_filter(filters.filter_for(self.sheet, rect, heading or words and not named))
+        self.actions_by_name["filter"].setChecked(self.sheet.filter is not None)
+
+    def clear_filter(self):
+        if self.sheet.filter is not None:
+            self._run_filter(replace(self.sheet.filter, conditions={}), "フィルターのクリア")
+
+    def reapply_filter(self):
+        if self.sheet.filter is not None:
+            self._run_filter(self.sheet.filter, "フィルターの再適用")
+
+    def open_filter(self, col):
+        """見出しのボタンを押したとき。同じ列の小窓が開いていたら、閉じるだけにする。"""
+        sheet, chosen, last = self.sheet, self.sheet.filter, self._filter_popup
+        if chosen is None or col not in chosen.columns(sheet) or self.locked:
+            return
+        if last is not None and last[1] == col and time.monotonic() - last[2]() < _REOPEN_SECONDS:
+            return
+        column = sheet.columns[col]
+        above = sheet.cell(chosen.first_row - 1, col) if chosen.first_row else None
+        name = column.name or display_text(above) or f"{column_letters(col)}列"
+        texts = self._busy(filters.listed_values, sheet, chosen, col, arrange.sort_key)
+        popup = FilterPopup(name, texts, chosen.conditions.get(column.id), self)
+        popup.applied.connect(lambda condition: self._run_filter(sheet.filter.with_condition(column.id, condition)))
+        popup.sortRequested.connect(lambda descending: self._sort_filtered(col, descending))
+        state = {"closed": 0.0}
+        popup.closed.connect(lambda: state.update(closed=time.monotonic()))
+        self._filter_popup = (popup, col, lambda: state["closed"])
+        header = self.grid.horizontalHeader()
+        self.grid.scrollTo(self.model.index(max(self.grid.rowAt(0), 0), col))
+        popup.open_under(header.button_rect(col), header)
+
+    def _sort_filtered(self, col, descending):
+        rows, cols = self.sheet.filter.rows(self.sheet), self.sheet.filter.columns(self.sheet)
+        if rows:
+            self._run_sort((rows.start, cols.start, rows.stop - 1, cols.stop - 1), [(col, descending)], False)
 
     # 検索と置換
 
@@ -1158,6 +1272,9 @@ class SheetWindow(QWidget):
         # 大きな表では、打つたびに止まらないよう、探すのにかかる時間だけ長く待つ
         self.find_bar.set_extra_delay(min(taken, _MAX_FIND_WAIT_MS))
         self._find_timer.setInterval(_FIND_DELAY_MS + min(taken, _MAX_FIND_WAIT_MS))
+        if self.sheet.hidden:
+            shown = set(self.sheet.shown_rows(0, self.sheet.row_count - 1))
+            self._found = [cell for cell in self._found if cell[0] in shown]
         if self._find_rects and self.find_bar.scope_check.isChecked():
             self._found = [(r, c) for r, c in self._found
                            if any(r0 <= r <= r1 and c0 <= c <= c1 for r0, c0, r1, c1 in self._find_rects)]
@@ -1399,7 +1516,8 @@ class SheetWindow(QWidget):
                 selection = (r0, r1, cols)
         dialog = ExportDialog(sheet.name, self._selection_text() if selection else None, len(self.book.sheets),
                               any(c.name for s in self.book.sheets for c in s.columns),
-                              any(s.has_formulas() for s in self.book.sheets), self)
+                              any(s.has_formulas() for s in self.book.sheets), self,
+                              has_hidden=any(s.hidden for s in self.book.sheets))
         if dialog.exec() != ExportDialog.DialogCode.Accepted:
             return
         scope = dialog.scope()
@@ -1419,7 +1537,8 @@ class SheetWindow(QWidget):
             return
         self._last_folder = os.path.dirname(path)
         try:
-            self._busy(self._write, path, scope, selection, dialog.names_check.isChecked(), with_formulas)
+            self._busy(self._write, path, scope, selection, dialog.names_check.isChecked(), with_formulas,
+                       dialog.hidden_check.isChecked())
         except fileio.FileError as e:
             QMessageBox.warning(self, WINDOW_TITLE, str(e))
             return
@@ -1432,7 +1551,7 @@ class SheetWindow(QWidget):
                 "\n元のファイルにある数式・グラフ・図形と、罫線や列の幅などの書式は失われます。"
         return QMessageBox.question(self, WINDOW_TITLE, text) == QMessageBox.StandardButton.Yes
 
-    def _write(self, path, scope, selection, with_names, with_formulas=False):
+    def _write(self, path, scope, selection, with_names, with_formulas=False, with_hidden=True):
         def whole(sheet):
             return sheet, (0, sheet.used_rows() - 1), list(range(sheet.used_columns()))
 
@@ -1442,7 +1561,7 @@ class SheetWindow(QWidget):
             parts = [(self.sheet, selection[:2], selection[2])]
         else:
             parts = [whole(self.sheet)]
-        tables = exchange.tables_to_write(self.book, parts, with_names, with_formulas)
+        tables = exchange.tables_to_write(self.book, parts, with_names, with_formulas, with_hidden)
         if path.lower().endswith(".xlsx"):
             fileio.write_xlsx(path, tables)
         else:
