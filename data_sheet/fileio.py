@@ -3,10 +3,13 @@ import csv
 import datetime as dt
 import os
 import re
+import shutil
+import tempfile
+import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 
-from .values import from_foreign, full_text, parse_text
+from .values import ERRORS, CellError, from_foreign, full_text, is_number, parse_text
 
 WHITESPACE = "whitespace"
 # (値, 表示名)
@@ -27,8 +30,9 @@ class FileError(Exception):
 class TableData:
     name: str
     rows: list
-    formulas: int = 0             # 式だったセルの数(値で読む)
-    formulas_without_value: int = 0
+    formulas: dict = field(default_factory=dict)  # {(行, 列): 「=…」}。rows には前に計算された値が入る
+    unread: int = 0               # 値だけを読んだ数式(複数のセルにまたがる配列数式など)の数
+    source: str = ""              # 同じファイルのシートどうしは、数式で互いを参照できる
     details: dict = field(default_factory=dict)
 
 
@@ -135,7 +139,16 @@ def _excel_value(value):
     # 時刻だけ・経過時間のセルは、表示どおりの文字にする
     if isinstance(value, (dt.time, dt.timedelta)):
         return str(value)
+    if isinstance(value, str) and value in ERRORS:
+        return CellError(value)
     return from_foreign(value)
+
+
+def _formula_text(value):
+    """式の文字。Excel が配列数式として書いた1セルだけの式も、普通の式として読む。"""
+    if hasattr(value, "text") and hasattr(value, "ref"):
+        value = value.text if ":" not in value.ref else None
+    return value if isinstance(value, str) and value.startswith("=") else None
 
 
 def _read_xlsx(path):
@@ -153,14 +166,20 @@ def _read_xlsx(path):
         formulas = openpyxl.load_workbook(path, read_only=True)
         try:
             for sheet in values.worksheets:
-                rows, count, missing = [], 0, 0
+                rows, found, unread = [], {}, 0
                 for row, source in zip(rows_of(values, sheet.title), rows_of(formulas, sheet.title, False)):
-                    for value, original in zip(row, source):
+                    cells = [_excel_value(value) for value in row]
+                    for col, original in enumerate(source):
                         if original.data_type == "f":
-                            count += 1
-                            missing += value is None
-                    rows.append([_excel_value(value) for value in row])
-                tables.append(TableData(sheet.title, _trim(rows), count, missing))
+                            text = _formula_text(original.value)
+                            if text is None:
+                                unread += 1
+                                continue
+                            found[len(rows), col] = text
+                            if cells[col] is None:
+                                cells[col] = ""  # 計算結果の無い数式。空の行として落とさないようにする
+                    rows.append(cells)
+                tables.append(TableData(sheet.title, _trim(rows), found, unread, path))
         finally:
             formulas.close()
     finally:
@@ -207,8 +226,67 @@ def write_text(path, rows, names=None):
         raise FileError(_write_error(path, e)) from e
 
 
+# Excel 2010 以降に加わった関数は、ファイルの中では _xlfn. を付ける決まり
+_NEWER = frozenset("""
+    ACOT CEILING.MATH CONCAT CONFIDENCE.NORM CONFIDENCE.T COVARIANCE.P COVARIANCE.S DAYS ERF.PRECISE ERFC.PRECISE
+    FLOOR.MATH FORECAST.LINEAR GAMMA GAMMALN.PRECISE IFNA IFS MAXIFS MINIFS MODE.SNGL NORM.DIST NORM.INV NORM.S.DIST
+    NORM.S.INV PERCENTILE.INC QUARTILE.INC RANK.AVG RANK.EQ STDEV.P STDEV.S SWITCH T.DIST.2T T.INV T.INV.2T TEXTJOIN
+    UNICHAR UNICODE VAR.P VAR.S XLOOKUP XOR
+""".split())
+_FUNCTION_OR_QUOTED = re.compile(r"""\"(?:[^"]|"")*"|'(?:[^']|'')*'|[A-Z][A-Z0-9.]*(?=\()""")
+_WRITTEN_FORMULA = re.compile(r'<c r="([A-Z]+[0-9]+)"([^>]*)><f>(.*?)</f><v ?/></c>', re.DOTALL)
+
+
+class FormulaCell:
+    """write_xlsx に渡す数式のセル。value は今の計算結果。"""
+    __slots__ = ("text", "value")
+
+    def __init__(self, text, value):
+        self.text, self.value = text, value
+
+
+def _file_formula(text):
+    return _FUNCTION_OR_QUOTED.sub(lambda m: "_xlfn." + m.group() if m.group() in _NEWER else m.group(), text)
+
+
+def _fill_results(path, results):
+    """openpyxl は数式の計算結果を書かないので、書いたあとのファイルに足す。
+
+    無くても Excel は開いたときに計算するが、pandas などで読むと空になってしまう。
+    """
+    def fill(match, values):
+        value = next(values)
+        if value is None:
+            return match.group()
+        kind = "e" if type(value) is CellError and value != "#CIRC!" else "b" if isinstance(value, bool) else \
+            "n" if is_number(value) else "str"
+        if isinstance(value, dt.datetime):
+            from openpyxl.utils.datetime import to_excel
+            kind, value = "n", to_excel(value)
+        text = str(int(value)) if kind == "b" else repr(value) if kind == "n" else _ILLEGAL_XLSX.sub("", str(value))
+        text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        place, attributes, formula = match.groups()
+        attributes = re.sub(r' t="[^"]*"', "", attributes)
+        return f'<c r="{place}"{attributes} t="{kind}"><f>{formula}</f><v>{text}</v></c>'
+
+    handle, temporary = tempfile.mkstemp(suffix=".xlsx", dir=os.path.dirname(os.path.abspath(path)))
+    os.close(handle)
+    try:
+        with zipfile.ZipFile(path) as source, zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as target:
+            for item in source.infolist():
+                data = source.read(item.filename)
+                values = results.get(item.filename)
+                if values:
+                    values = iter(values)
+                    data = _WRITTEN_FORMULA.sub(lambda m, v=values: fill(m, v), data.decode("utf-8")).encode("utf-8")
+                target.writestr(item, data)
+        shutil.copyfile(temporary, path)
+    finally:
+        os.remove(temporary)
+
+
 def write_xlsx(path, tables):
-    """tables は (シート名, 行のリスト, 見出しの行か None) の並び。"""
+    """tables は (シート名, 行のリスト, 見出しの行か None) の並び。セルは値か FormulaCell。"""
     import openpyxl
     from openpyxl.cell import WriteOnlyCell
 
@@ -219,10 +297,23 @@ def write_xlsx(path, tables):
             raise FileError(f"シート「{name}」は {height:,} 行 × {width:,} 列で、Excel の上限"
                             f"({XLSX_MAX_ROWS:,} 行 × {XLSX_MAX_COLUMNS:,} 列)を越えています。csv か txt でエクスポートしてください。")
     book = openpyxl.Workbook(write_only=True)
-    for name, rows, names in tables:
+    results = {}
+    for number, (name, rows, names) in enumerate(tables, 1):
         sheet = book.create_sheet(name)
+        written_results = results.setdefault(f"xl/worksheets/sheet{number}.xml", [])
 
         def cell(value):
+            if type(value) is FormulaCell:
+                written_results.append(value.value)
+                written = WriteOnlyCell(sheet, value=_file_formula(value.text))
+                written.data_type = "f"
+                if isinstance(value.value, dt.datetime):
+                    written.number_format = _date_format(value.value)
+                return written
+            if type(value) is CellError and value != "#CIRC!":
+                written = WriteOnlyCell(sheet, value=str(value))
+                written.data_type = "e"
+                return written
             if isinstance(value, str):
                 written = WriteOnlyCell(sheet, value=_ILLEGAL_XLSX.sub("", value))
                 # = で始まる文字が式になったり、#N/A がエラーになったりしないよう、文字として書く
@@ -230,7 +321,7 @@ def write_xlsx(path, tables):
                 return written
             if isinstance(value, dt.datetime):
                 written = WriteOnlyCell(sheet, value=value)
-                written.number_format = "yyyy/mm/dd" if value.time() == dt.time() else "yyyy/mm/dd hh:mm:ss"
+                written.number_format = _date_format(value)
                 return written
             return value
 
@@ -238,10 +329,19 @@ def write_xlsx(path, tables):
             sheet.append([cell(text) if text else None for text in names])
         for row in rows:
             sheet.append([cell(value) for value in row])
+    with_formulas = any(results.values())
+    if with_formulas:
+        book.calculation.fullCalcOnLoad = True  # Excel で開いたときに、Excel の計算で入れ直してもらう
     try:
         book.save(path)
+        if with_formulas:
+            _fill_results(path, results)
     except OSError as e:
         raise FileError(_write_error(path, e)) from e
+
+
+def _date_format(value):
+    return "yyyy/mm/dd" if value.time() == dt.time() else "yyyy/mm/dd hh:mm:ss"
 
 
 def _write_error(path, error):

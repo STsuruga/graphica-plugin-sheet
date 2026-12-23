@@ -3,6 +3,7 @@ import datetime as dt
 import pytest
 
 from data_sheet import fileio
+from data_sheet.values import CellError
 
 
 def read_text(tmp_path, raw, **kwargs):
@@ -55,21 +56,39 @@ def test_xlsx_round_trip(tmp_path):
     fileio.write_xlsx(path, [("one", ROWS, None), ("two", [[1]], ["名前", ""])])
     one, two = fileio.read_file(path)
     assert (one.name, two.name) == ("one", "two")
-    assert one.rows == ROWS and one.formulas == 0
+    assert one.rows == ROWS and one.formulas == {}
     assert two.rows == [["名前"], [1]]
     import openpyxl
     cells = openpyxl.load_workbook(path)["one"]
     assert cells["A3"].data_type == "s" and cells["C3"].data_type == "s"
 
 
-def test_xlsx_formulas_are_read_as_values(tmp_path):
+def test_xlsx_formulas_are_read_with_their_results(tmp_path):
     import openpyxl
+    from openpyxl.worksheet.formula import ArrayFormula
     path = str(tmp_path / "f.xlsx")
     book = openpyxl.Workbook()
     book.active.append([1, "=A1+1"])
+    book.active["C1"] = ArrayFormula("C1", "=SUM(A1:B1*2)")
+    book.active["D1"] = ArrayFormula("D1:D2", "=A1:A2*2")
     book.save(path)
     table = fileio.read_file(path)[0]
-    assert (table.rows, table.formulas, table.formulas_without_value) == ([[1]], 1, 1)
+    assert (table.rows, table.unread) == ([[1, "", ""]], 1)  # 計算結果の無い数式は "" で場所を空けておく
+    assert table.formulas == {(0, 1): "=A1+1", (0, 2): "=SUM(A1:B1*2)"}
+
+
+def test_written_formulas_carry_their_results(tmp_path):
+    import openpyxl
+    path, day = str(tmp_path / "f.xlsx"), dt.datetime(2026, 1, 2)
+    cells = [fileio.FormulaCell('=STDEV.S(A1:A2)&"IFS(<"', "a<b"), fileio.FormulaCell("=1/0", CellError("#DIV/0!")),
+             fileio.FormulaCell("=A1>1", True), fileio.FormulaCell("=A1*1.5", 1.5), fileio.FormulaCell("=A1+1", day), 7]
+    fileio.write_xlsx(path, [("s", [cells, [CellError("#N/A"), "=text"]], ["n"] + [""] * 5), ("t", [[1]], None)])
+    raw = openpyxl.load_workbook(path)["s"]
+    assert raw["A2"].value == '=_xlfn.STDEV.S(A1:A2)&"IFS(<"' and raw["B3"].data_type == "s"
+    table = fileio.read_file(path)[0]
+    assert table.rows[1] == ["a<b", "#DIV/0!", True, 1.5, day, 7] and type(table.rows[1][1]) is CellError
+    assert type(table.rows[2][0]) is CellError and type(table.rows[2][1]) is str
+    assert len(table.formulas) == 5
 
 
 def test_csv_for_excel(tmp_path):

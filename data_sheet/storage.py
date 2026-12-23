@@ -1,9 +1,13 @@
 """ブックと、プロジェクトファイル(.gra)に入れる JSON の値の変換。"""
 import datetime as dt
 
+from .address import cell_label
+from .formula import FormulaSyntaxError, bounds, inside
+from .values import ERRORS, CellError
 from .workbook import Column, Link, LinkColumn, Sheet, Workbook
 
-FORMAT = 1
+FORMAT = 2
+PLAIN_FORMAT = 1  # 数式の無いブックはこの形で書く(v0.1 でもそのまま開ける)
 
 
 class StorageError(Exception):
@@ -15,7 +19,47 @@ def _encode(value):
 
 
 def _decode(value):
-    return dt.datetime.fromisoformat(value["d"]) if isinstance(value, dict) else value
+    if isinstance(value, dict):
+        return dt.datetime.fromisoformat(value["d"])
+    return CellError(value) if isinstance(value, str) and value in ERRORS else value
+
+
+def _encode_formulas(book, sheet, col, column):
+    """[式の文字, その式を書いた行, [始まりの行, 数, …]] の並び。下へコピーした式は1つにまとまる。"""
+    rows_of = {}
+    for row, row_id in enumerate(sheet.row_ids):
+        formula = column.formulas.get(row_id)
+        if formula is not None:
+            rows_of.setdefault(formula, []).append(row)
+    entries = []
+    for formula, rows in rows_of.items():
+        # 端の行では参照が表の外に出て #REF! と書かれてしまうので、全部が表に収まる行で書く
+        home = next((row for row in (rows[0], rows[-1], rows[len(rows) // 2]) if _all_inside(formula, row, col)), None)
+        if home is None:
+            entries.extend([book.text_of(formula, row, col), row, [row, 1]] for row in rows)
+            continue
+        runs = []
+        for row in rows:
+            if runs and row == runs[-2] + runs[-1]:
+                runs[-1] += 1
+            else:
+                runs += [row, 1]
+        entries.append([book.text_of(formula, home, col), home, runs])
+    return entries
+
+
+def _all_inside(formula, row, col):
+    return all(inside(*bounds(ref, row, col)) for ref in formula.refs if hasattr(ref, "sheet"))
+
+
+def _decode_formulas(book, sheet, col, column, entries):
+    for text, home, runs in entries:
+        try:
+            formula = book.read_formula(text, home, col)
+        except FormulaSyntaxError as e:
+            raise StorageError(f"シート「{sheet.name}」の {cell_label(home, col)} の数式を読めません: {text}") from e
+        for start, count in zip(runs[::2], runs[1::2]):
+            column.formulas.update(dict.fromkeys(sheet.row_ids[start:start + count], formula))
 
 
 def _trimmed(cells):
@@ -36,6 +80,9 @@ def to_data(book):
             "next_row": sheet.next_row_id, "next_column": sheet.next_column_id,
             "columns": [{"id": c.id, "name": c.name, "cells": _trimmed(c.cells)} for c in sheet.columns],
         }
+        for col, column in enumerate(sheet.columns):
+            if column.formulas:
+                data["columns"][col]["formulas"] = _encode_formulas(book, sheet, col, column)
         if sheet.row_ids != list(range(sheet.row_count)):
             data["row_ids"] = list(sheet.row_ids)
         sheets.append(data)
@@ -44,7 +91,8 @@ def to_data(book):
         "header": link.header_row, "dataset_name": link.dataset_name,
         "columns": [{"id": c.column_id, "name": c.name, "title": c.title, "raw": c.raw} for c in link.columns],
     } for link in book.links]
-    return {"format": FORMAT, "active": book.active_id, "next_sheet": book.next_sheet_id,
+    form = FORMAT if any(sheet.has_formulas() for sheet in book.sheets) else PLAIN_FORMAT
+    return {"format": form, "active": book.active_id, "next_sheet": book.next_sheet_id,
             "sheets": sheets, "links": links}
 
 
@@ -65,6 +113,12 @@ def from_data(data):
     except (KeyError, TypeError, ValueError, AttributeError) as e:
         raise StorageError("プロジェクトに入っているシートのデータが壊れています。") from e
     book = Workbook(sheets, links)
+    try:
+        for sheet, entry in zip(sheets, data["sheets"]):
+            for col, (column, stored) in enumerate(zip(sheet.columns, entry["columns"])):
+                _decode_formulas(book, sheet, col, column, stored.get("formulas", ()))
+    except (TypeError, ValueError) as e:
+        raise StorageError("プロジェクトに入っているシートのデータが壊れています。") from e
     book.next_sheet_id = max(book.next_sheet_id, data.get("next_sheet", 0))
     if book.sheet(data.get("active")) is not None:
         book.active_id = data["active"]
