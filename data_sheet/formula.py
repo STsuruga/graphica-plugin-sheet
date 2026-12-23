@@ -8,6 +8,7 @@ import weakref
 from typing import NamedTuple
 
 from .address import column_index, column_letters
+from .functions import FUNCTIONS, argument_problem
 from .values import CellError
 
 MAX_ROWS, MAX_COLUMNS = 1_048_576, 16_384
@@ -243,7 +244,11 @@ class _Parser:
             return ("ref", value)
         if kind == "call":
             self.at += 1
-            return ("call", value, self._arguments())
+            arguments = self._arguments()
+            problem = argument_problem(value, len(arguments))
+            if problem:
+                raise FormulaSyntaxError(problem)
+            return ("call", value, arguments)
         if value == "(":
             inner = self._expression(0)
             self._close()
@@ -319,6 +324,23 @@ def cycle_dollars(text, position):
         changed.append(following[0] + letters + following[1] + digits)
     made = prefix + bang + ":".join(changed)
     return text[:match.start()] + made + text[match.end():], match.start() + len(made)
+
+
+def needs_array(formula):
+    """範囲のまま計算する所があるか(「SUM(A1:A3*2)」など)。
+
+    ファイルには配列数式として書かないと、Excel は同じ行の1つのセルだけを使って計算する。
+    """
+    def walk(tree, whole):
+        kind = tree[0]
+        if kind == "ref":
+            return not whole and isinstance(formula.refs[tree[1]], Area)
+        if kind == "call":
+            taken = tree[1] in ("ROW", "COLUMN") or tree[1] in FUNCTIONS and FUNCTIONS[tree[1]].kind == "table"
+            return any(walk(argument, taken) for argument in tree[2])
+        return any(walk(part, False) for part in tree[1:] if isinstance(part, tuple))
+
+    return formula.tree[0] != "ref" and walk(formula.tree, False)
 
 
 # 位置

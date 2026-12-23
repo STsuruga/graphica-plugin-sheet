@@ -299,6 +299,21 @@ def test_xlsx_round_trip_with_formulas(drive, tmp_path, boxes):
     assert fileio.read_file(path)[0].formulas == {}
 
 
+def test_calculations_over_arrays_are_written_as_array_formulas(drive, tmp_path):
+    import openpyxl
+    d = drive()
+    book, sheet = d.w.book, d.w.sheet
+    texts = ["=SUM(A1:A3*2)", "=SUM(A1:A3)*2", "=SUMPRODUCT(A1:A3,B1:B3)"]
+    book.run(SetCells(sheet.id, 0, 2, [[book.read_formula(text, r, 2)] for r, text in enumerate(texts)]))
+    path = str(tmp_path / "a.xlsx")
+    d.w._write(path, "sheet", None, False, True)
+    cells = openpyxl.load_workbook(path)["data"]
+    assert (cells["C1"].value.text, cells["C1"].value.ref) == (texts[0], "C1")
+    assert [cells["C2"].value, cells["C3"].value] == texts[1:]
+    table = fileio.read_file(path)[0]
+    assert [row[2] for row in table.rows] == [12, 12, 140] and list(table.formulas.values()) == texts
+
+
 def test_opening_xlsx_reports_what_could_not_be_calculated(drive, tmp_path, boxes):
     path = str(tmp_path / "in.xlsx")
     formula = fileio.FormulaCell

@@ -69,7 +69,13 @@ DATA = [[1, 10, "a", D(2026, 1, 1)], [2, 20, "b", D(2026, 1, 2)], [3, None, "A",
     ('=FIND("z","abc")', "#VALUE!"), ('=SUBSTITUTE("aXbXc","X","-",2)', "aXb-c"), ('=TEXTJOIN(",",TRUE,C1:C5)', "a,b,A,TRUE"), ('=CONCAT(C1:C2,1)', "ab1"),
     ('=TEXT(1234.5,"#,##0.00")', "1,234.50"), ('=TEXT(0.256,"0.0%")', "25.6%"), ('=TEXT(12345.678,"0.00E+00")', "1.23E+04"), ('=TEXT(D1,"yyyy-mm-dd")', "2026-01-01"),
     ('=TEXT(5,"000")', "005"), ("=VALUE(\"1.5\")", 1.5), ("=DATE(2024,2,30)", D(2024, 3, 1)), ("=EOMONTH(DATE(2024,1,31),1)", D(2024, 2, 29)), ("=EDATE(DATE(2024,1,31),1)", D(2024, 2, 29)),
-    ("=WEEKDAY(DATE(2026,12,24))", 5), ("=SUM(A1:A3", 6), ("=IF(A1,,5)", 0), ("=SUM()", "#VALUE!"), ("=A1:A5", "#VALUE!"), ("=SUM(A1:A5)*TRUE", 15),
+    ("=WEEKDAY(DATE(2026,12,24))", 5), ("=SUM(A1:A3", 6), ("=IF(A1,,5)", 0), ("=A1:A5", "#VALUE!"), ("=SUM(A1:A5)*TRUE", 15),
+    # ここから下の期待値は、本物の Excel 16 に計算させて確かめたもの
+    ("=(-8)^(1/3)", -2), ("=(-8)^0.5", "#NUM!"), ("=CEILING(-2.5,-2)", -4), ("=CEILING(2.5,-2)", "#NUM!"), ("=FLOOR(2.5,0)", "#DIV/0!"), ("=FLOOR(-2.5,-2)", -2),
+    ("=MROUND(5,-2)", "#NUM!"), ("=ATAN2(0,0)", "#DIV/0!"), ("=COUNT(1/0,1)", 1), ("=COUNTA(1/0,2)", 2), ("=PRODUCT(C1:C5)", 0), ("=INDEX(A1:C5,2)", "#REF!"),
+    ('=1E20&""', "1E+20"), ('=1E19&""', "10000000000000000000"), ('=1E-5&""', "0.00001"), ('=1E-18&""', "0.000000000000000001"), ('=1E-19&""', "1E-19"), ('=1/3E5&""', "3.33333333333333E-06"),
+    ('=TEXT(12,"0.##")', "12."), ('=TEXT(TRUE,"0")', "TRUE"), ("=SECOND(0.5001)", 9), ('=TEXT(0.5001,"hh:mm:ss")', "12:00:09"), ('=TEXT(0.5001,"h:mm")', "12:00"),
+    ("=AVERAGE(IF(A1:A5>2,B1:B5))", 20), ("=SUM(ROUND(A1:A5/3,2))", 5), ("=COUNT(1/(A1:A5>2))", 3), ("=INDEX(A1:A5,MATCH(1,(A1:A5>2)*(B1:B5=40),0))", 4),
     ("=TIME(12,0,0)", .5), ("=PI()", math.pi), ("=2=2=TRUE", True), ("＝ＳＵＭ（Ａ１：Ａ２）", 3),
 ])
 def test_results(text, expected):
@@ -84,7 +90,7 @@ def test_results(text, expected):
         assert value == pytest.approx(expected, rel=1e-12, abs=1e-12) and type(value) in (int, float)
 
 
-@pytest.mark.parametrize("text", ["=", "=1+", "=A1 B1", "=nowhere!A1", "=1)", "=SUM(1 2)", "=[a.xlsx]S!A1", "={1,2}", "=XFE1", "=A1048577+1:"])
+@pytest.mark.parametrize("text", ["=", "=1+", "=A1 B1", "=nowhere!A1", "=1)", "=SUM(1 2)", "=[a.xlsx]S!A1", "={1,2}", "=XFE1", "=SUM()", "=PI(1)", "=LEFT()", "=A1048577+1:"])
 def test_unreadable_formulas(text):
     if text == "=XFE1":  # 表の外の番地は、名前と同じ扱いにしないで断る
         with pytest.raises(FormulaSyntaxError):

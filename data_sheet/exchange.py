@@ -2,7 +2,7 @@
 import datetime as dt
 
 from .fileio import FormulaCell
-from .formula import FormulaSyntaxError, formula_text, move_formula
+from .formula import FormulaSyntaxError, formula_text, move_formula, needs_array
 from .functions import FUNCTIONS, serial
 from .recalc import NAMES
 from .values import CellError, is_number
@@ -93,7 +93,7 @@ def tables_to_write(book, parts, with_names, with_formulas):
         value = sheet.cell(row, col)
         if lost or type(value) is CellError and value == "#CIRC!":
             return value
-        return FormulaCell(formula_text(moved, *target, book.sheet_name), value)
+        return FormulaCell(formula_text(moved, *target, book.sheet_name), value, needs_array(formula))
 
     return [(sheet.name, [[write(sheet, r, c) for c in cols] for r in range(r0, r1 + 1)], names[sheet.id])
             for sheet, (r0, r1), cols in parts]

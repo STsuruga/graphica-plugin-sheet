@@ -314,7 +314,7 @@ class _Compiler:
         def table(row):
             args = [guarded(f, row) for f in compiled]
             for arg in args:
-                if type(arg) is CellError:
+                if type(arg) is CellError and name not in ("COUNT", "COUNTA"):
                     return arg
             return guarded(call, *args)
 

@@ -9,6 +9,7 @@ import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 
+from .address import column_letters
 from .values import ERRORS, CellError, from_foreign, full_text, is_number, parse_text
 
 WHITESPACE = "whitespace"
@@ -234,15 +235,15 @@ _NEWER = frozenset("""
     UNICHAR UNICODE VAR.P VAR.S XLOOKUP XOR
 """.split())
 _FUNCTION_OR_QUOTED = re.compile(r"""\"(?:[^"]|"")*"|'(?:[^']|'')*'|[A-Z][A-Z0-9.]*(?=\()""")
-_WRITTEN_FORMULA = re.compile(r'<c r="([A-Z]+[0-9]+)"([^>]*)><f>(.*?)</f><v ?/></c>', re.DOTALL)
+_WRITTEN_FORMULA = re.compile(r'<c r="([A-Z]+[0-9]+)"([^>]*)>(<f[^>]*>.*?</f>)<v ?/></c>', re.DOTALL)
 
 
 class FormulaCell:
     """write_xlsx に渡す数式のセル。value は今の計算結果。"""
-    __slots__ = ("text", "value")
+    __slots__ = ("text", "value", "array")
 
-    def __init__(self, text, value):
-        self.text, self.value = text, value
+    def __init__(self, text, value, array=False):
+        self.text, self.value, self.array = text, value, array
 
 
 def _file_formula(text):
@@ -267,7 +268,7 @@ def _fill_results(path, results):
         text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         place, attributes, formula = match.groups()
         attributes = re.sub(r' t="[^"]*"', "", attributes)
-        return f'<c r="{place}"{attributes} t="{kind}"><f>{formula}</f><v>{text}</v></c>'
+        return f'<c r="{place}"{attributes} t="{kind}">{formula}<v>{text}</v></c>'
 
     handle, temporary = tempfile.mkstemp(suffix=".xlsx", dir=os.path.dirname(os.path.abspath(path)))
     os.close(handle)
@@ -289,6 +290,7 @@ def write_xlsx(path, tables):
     """tables は (シート名, 行のリスト, 見出しの行か None) の並び。セルは値か FormulaCell。"""
     import openpyxl
     from openpyxl.cell import WriteOnlyCell
+    from openpyxl.worksheet.formula import ArrayFormula
 
     for name, rows, names in tables:  # openpyxl は越えても黙って書き、Excel で開けないファイルになる
         height = len(rows) + (names is not None)
@@ -298,14 +300,18 @@ def write_xlsx(path, tables):
                             f"({XLSX_MAX_ROWS:,} 行 × {XLSX_MAX_COLUMNS:,} 列)を越えています。csv か txt でエクスポートしてください。")
     book = openpyxl.Workbook(write_only=True)
     results = {}
-    for number, (name, rows, names) in enumerate(tables, 1):
+    for index, (name, rows, names) in enumerate(tables, 1):
         sheet = book.create_sheet(name)
-        written_results = results.setdefault(f"xl/worksheets/sheet{number}.xml", [])
+        written_results = results.setdefault(f"xl/worksheets/sheet{index}.xml", [])
 
-        def cell(value):
+        def cell(value, col=0, row=0):
             if type(value) is FormulaCell:
                 written_results.append(value.value)
-                written = WriteOnlyCell(sheet, value=_file_formula(value.text))
+                text = _file_formula(value.text)
+                if value.array:
+                    place = f"{column_letters(col)}{row}"
+                    text = ArrayFormula(place, text)
+                written = WriteOnlyCell(sheet, value=text)
                 written.data_type = "f"
                 if isinstance(value.value, dt.datetime):
                     written.number_format = _date_format(value.value)
@@ -327,8 +333,8 @@ def write_xlsx(path, tables):
 
         if names is not None:
             sheet.append([cell(text) if text else None for text in names])
-        for row in rows:
-            sheet.append([cell(value) for value in row])
+        for number, row in enumerate(rows, 1 if names is None else 2):
+            sheet.append([cell(value, col, number) for col, value in enumerate(row)])
     with_formulas = any(results.values())
     if with_formulas:
         book.calculation.fullCalcOnLoad = True  # Excel で開いたときに、Excel の計算で入れ直してもらう

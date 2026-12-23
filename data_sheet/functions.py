@@ -115,10 +115,15 @@ def to_text(value):
 
 
 def number_text(number):
-    if isinstance(number, float) and not number.is_integer():
-        text = f"{number:.15g}"
-        return text.replace("e+", "E+").replace("e-", "E-")
-    return full_text(number)
+    """文字にした数値。15桁に丸め、長くなりすぎるものだけ 1E+20 の形にする(Excel と同じ)。"""
+    digits, exponent = f"{number:.14E}".split("E")
+    digits, exponent = digits.rstrip("0").rstrip("."), int(exponent)
+    if number == 0:
+        return "0"
+    places = max(len(digits.lstrip("-").replace(".", "")) - 1 - exponent, 0)
+    if (0 <= exponent or places < 19) and exponent < 20:
+        return f"{float(f'{number:.15g}'):.{places}f}"
+    return f"{digits}E{'-' if exponent < 0 else '+'}{abs(exponent):02d}"
 
 
 def to_bool(value):
@@ -195,6 +200,8 @@ def power(a, b):
     a, b = to_number(a), to_number(b)
     if a == 0 and b <= 0:
         raise Problem(DIV0 if b < 0 else NUM)
+    if a < 0 and b != int(b) and round(1 / b) % 2 and abs(1 / b - round(1 / b)) < 1e-9:
+        return checked(-(-a) ** b)  # (-8)^(1/3) は -2(奇数乗根だけは負の数でも計算する)
     return checked(float(a) ** b)
 
 
@@ -232,10 +239,28 @@ def elementwise(function, args):
             return arg
         return arg.get(i if arg.height > 1 else 0, j if arg.width > 1 else 0)
 
-    return Table([[guarded(function, *(pick(arg, i, j) for arg in args)) for j in range(width)] for i in range(height)])
+    def at(i, j):
+        value = guarded(function, *(pick(arg, i, j) for arg in args))
+        return 0.0 if value is None else value  # 計算の途中の配列では、空のセルは 0
+
+    return Table([[at(i, j) for j in range(width)] for i in range(height)])
 
 
 # 関数の一覧
+
+def argument_problem(name, count):
+    """引数の数が合わなければ、利用者に見せる理由。Excel は数の合わない式のあるファイルを開けない。"""
+    definition = FUNCTIONS.get(name)
+    if name in ("ROW", "COLUMN"):
+        least, most, hint = 0, 1, "[範囲]"
+    elif definition is None:
+        return None
+    else:
+        least, most, hint = definition.least, definition.most, definition.hint
+    if least <= count <= most:
+        return None
+    return f"{name} の引数が{'足りません' if count < least else '多すぎます'}: {name}({hint})"
+
 
 class Function:
     """kind: "scalar"(値を受け取る。範囲なら要素ごと)、"table"(参照を範囲のまま受け取る)、"lazy"(要る引数だけ計算する)。"""
@@ -311,7 +336,7 @@ _math("TAN", math.tan, "角度(ラジアン)")
 _math("ASIN", math.asin)
 _math("ACOS", math.acos)
 _math("ATAN", math.atan)
-_math("ATAN2", lambda x, y: math.atan2(y, x), "x, y")
+_math("ATAN2", lambda x, y: math.atan2(y, x) if x or y else 1 / 0, "x, y")
 _math("SINH", math.sinh)
 _math("COSH", math.cosh)
 _math("TANH", math.tanh)
@@ -364,22 +389,36 @@ define("ROUNDDOWN", "数値, 桁数")(lambda x, d: _rounded(x, d, math.floor))
 define("TRUNC", "数値, [桁数]")(lambda x, d=0: _rounded(x, d, math.floor))
 
 
-def _to_multiple(how):
+def _to_multiple(how, signed=True, at_zero=0.0):
+    """signed: 基準値の符号をそのまま使う(負どうしなら 0 から見た向きが逆になる。正と負の組は #NUM!)。"""
     def run(x, step=1):
-        x, step = to_number(x), abs(to_number(step))
-        return checked(float(f"{how(float(f'{x / step:.15g}')) * step:.15g}")) if step else 0.0
+        x, step = to_number(x), to_number(step)
+        step = step if signed else abs(step)
+        if step == 0 or x == 0:
+            if x and at_zero is not None or not x:
+                return 0.0
+            raise Problem(DIV0)
+        if x > 0 > step:
+            raise Problem(NUM)
+        return checked(float(f"{how(float(f'{x / step:.15g}')) * step:.15g}"))
     return run
 
 
+def _round_to_multiple(x, step):
+    if to_number(x) < 0 < to_number(step):
+        raise Problem(NUM)
+    return _to_multiple(lambda v: math.floor(v + 0.5))(x, step)
+
+
 define("CEILING", "数値, 基準値")(_to_multiple(math.ceil))
-define("FLOOR", "数値, 基準値")(_to_multiple(math.floor))
-define("CEILING.MATH", "数値, [基準値]")(_to_multiple(math.ceil))
-define("FLOOR.MATH", "数値, [基準値]")(_to_multiple(math.floor))
-define("MROUND", "数値, 倍数")(_to_multiple(lambda v: math.copysign(math.floor(abs(v) + 0.5), v)))
+define("FLOOR", "数値, 基準値")(_to_multiple(math.floor, at_zero=None))
+define("CEILING.MATH", "数値, [基準値]")(_to_multiple(math.ceil, signed=False))
+define("FLOOR.MATH", "数値, [基準値]")(_to_multiple(math.floor, signed=False))
+define("MROUND", "数値, 倍数")(_round_to_multiple)
 _aggregate("GCD", lambda v: math.gcd(*(int(x) for x in v)), hint="整数, …")
 _aggregate("LCM", lambda v: math.lcm(*(int(x) for x in v)), hint="整数, …")
 _aggregate("SUMSQ", lambda v: math.fsum(x * x for x in v), 0)
-_aggregate("PRODUCT", math.prod, 0)
+_aggregate("PRODUCT", lambda v: math.prod(v) if len(v) else 0, 0)
 
 
 @define("SUM", "数値, …", "table")
@@ -921,11 +960,16 @@ def _match(value, table, mode=1):
 
 
 @define("INDEX", "範囲, 行の番号, [列の番号]", "table")
-def _index(table, row, col=None):
+def _index(table, row, *rest):
     table, row = _table(table), to_int(_single(row))
-    if col is None and table.height == 1:
+    if rest:
+        col = to_int(_single(rest[0]))
+    elif table.height == 1:
         row, col = 1, row
-    col = 1 if col is None and table.width == 1 else to_int(_single(col))
+    elif table.width == 1:
+        col = 1
+    else:
+        raise Problem(REF)
     if row < 0 or col < 0:
         raise Problem(VALUE)
     if row > table.height or col > table.width:
@@ -1124,8 +1168,9 @@ _NUMBER_CODE = re.compile(r"([^0#?.]*)([0#?,]*)(?:(\.)([0#?]*))?(?:(E)([+-])(0+)
 def _text(value, code):
     """よく使う形だけ: 0 / 0.00 / #,##0 / 0% / 0.00E+00 と、yyyy/mm/dd hh:mm:ss の組み合わせ。"""
     code = to_text(code)
-    if isinstance(value, str) and type(value) is not CellError and isinstance(guarded(to_number, value), CellError):
-        return value
+    if isinstance(value, bool) or isinstance(value, str) and type(value) is not CellError \
+            and isinstance(guarded(to_number, value), CellError):
+        return to_text(value)
     number = to_number(value)
     if code.upper() in ("GENERAL", "G/標準", "@", ""):
         return number_text(number) if code else ""
@@ -1151,11 +1196,13 @@ def _text(value, code):
             rest = rest[:-1]
         least = whole.count("0")
         integer = "" if integer == "0" and least == 0 else integer.zfill(least)
-        body = integer + (dot + rest if rest or (dot and optional == 0) else "")
+        body = integer + dot + rest
     return ("-" if number < 0 and re.search("[1-9]", body) else "") + head + body + (percent or "") + tail
 
 
 def _date_format(moment, code):
+    if "s" in re.sub(r'"[^"]*"', "", code).lower():
+        moment = _to_second(moment)
     pieces, previous = _DATE_CODES.findall(code), ""
     made = []
     for i, piece in enumerate(pieces):
@@ -1188,6 +1235,11 @@ def to_moment(value):
     return moment_of(number)
 
 
+def _to_second(value):
+    """秒に丸めた時刻。"""
+    return (to_moment(value) + dt.timedelta(milliseconds=500)).replace(microsecond=0)
+
+
 def _month_shift(moment, months):
     index = moment.year * 12 + moment.month - 1 + months
     year, month = divmod(index, 12)
@@ -1210,9 +1262,9 @@ define("NOW", "", volatile=True)(lambda: dt.datetime.now().replace(microsecond=0
 define("YEAR", "日付")(lambda d: float(to_moment(d).year))
 define("MONTH", "日付")(lambda d: float(to_moment(d).month))
 define("DAY", "日付")(lambda d: float(to_moment(d).day))
-define("HOUR", "時刻")(lambda d: float(to_moment(d).hour))
-define("MINUTE", "時刻")(lambda d: float(to_moment(d).minute))
-define("SECOND", "時刻")(lambda d: float(to_moment(d).second))
+define("HOUR", "時刻")(lambda d: float(_to_second(d).hour))
+define("MINUTE", "時刻")(lambda d: float(_to_second(d).minute))
+define("SECOND", "時刻")(lambda d: float(_to_second(d).second))
 define("TIME", "時, 分, 秒")(
     lambda h, m, s: (to_int(h) * 3600 + to_int(m) * 60 + to_int(s)) % 86400 / 86400)
 define("DAYS", "終わりの日付, 始めの日付")(lambda b, a: float((to_moment(b).date() - to_moment(a).date()).days))

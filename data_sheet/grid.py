@@ -288,7 +288,7 @@ class CellDelegate(QStyledItemDelegate):
     def _fit(self, editor, index):
         """長い数式が見えるよう、欄を右へ広げる。"""
         cell = self.parent().visualRect(index)
-        wanted = editor.fontMetrics().horizontalAdvance(editor.text()) + 16
+        wanted = editor.fontMetrics().horizontalAdvance(editor.text()) + 32
         room = self.parent().viewport().width() - cell.left()
         editor.resize(max(cell.width(), min(wanted, room)), editor.height())
 
