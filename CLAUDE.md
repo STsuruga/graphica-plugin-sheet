@@ -19,11 +19,12 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
   操作の向き(反映・戻す)ではなく残る側で言う(グラフの値を使う / シートの値を使う)。
 
 ## 構成(data_sheet/)
-- Qt にも本体にも依存しない: address / values / workbook(データと履歴)/ ranges / fileio / storage
+- Qt にも本体にも依存しない: address / values / workbook(データと履歴)/ ranges / fileio / storage /
+  styles(書式)/ arrange(並べ替え・検索・置換)
 - 数式(どれも Qt 非依存): formula(読み取り・参照の付け替え)/ functions(演算子と関数)/ recalc(依存と再計算)/
   exchange(xlsx との受け渡し)。formula_edit は数式を打つ欄と数式バー(画面)。
 - frames(シートの範囲 → DataFrame)、links(データセットとの連動。状態は ok / conflict / dormant / broken)
-- 画面: grid(表)/ buttons / dialogs / window / taskbar(シートの窓をタスクバーに出す)
+- 画面: grid(表)/ buttons / dialogs / find_bar / style_menus / window / taskbar(シートの窓をタスクバーに出す)
 
 ### 壊しやすい約束
 - 数式は Column.formulas(行の id → Formula)、計算した値は Column.cells。値を読む側は数式を知らなくてよい。
@@ -33,6 +34,16 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
 - 循環の判定(recalc._run_tangled)は、計算の順番で結果が変わらないようにセル単位の強連結成分で決める。
 - xlsx に、引数の数の合わない式を書くと Excel がファイルごと開けない。入力の時点で断る(functions.argument_problem)。
   範囲のまま計算する式(SUM(A1:A3*2) など)は配列数式として書く。新しい関数には _xlfn. を付ける(fileio._NEWER)。
+- 書式は Column.style(列全体)と Column.styles(行の id → 列と違うものだけ)。変更の種類は "styles" で、連動と再計算は無視する。
+  書式と固定は保存データの追加の項目で、知らない版は読み飛ばす(FORMAT は上げない)。
+- 並べ替えは、行を丸ごと動かせるときは行の id ごと動かす(SortRows。本体のマスクが同じ行に付いていく)。
+  範囲の外に値があるときは中身だけを書き換え(SortCells)、Change.moved を見て links が本体のマスクを付け替える。
+- 表示形式は styles.normalized を通したものだけを持つ。Excel は読めない形が1つでもあると、ファイルを丸ごと開けない
+  (0.0 nm は 0.0 "nm" にする)。よくある形は styles._quick が作る。functions の TEXT と同じ結果になること(テストあり)。
+- 日本語版 Excel は日付の形を番号だけで保存し、openpyxl は知らない(fileio._LOCAL_DATES で補う)。
+- 編集中に表が描き直されると Qt が setEditorData を呼び直す。最初の1回しか入れない(打っている文字が消える)。
+- 行と列の固定は、別の表を重ねず1つの GridView で描き分ける。位置は visualRect / indexAt / rowAt / columnAt と、
+  見出しの sectionViewportPosition / logicalIndexAt の読み替えに任せる。描くときの _place だけは、読み替えない位置を使う。
 - 保存の FORMAT は、数式があれば 2、無ければ 1(v0.1 でも開ける)。
 - 数式を打っている間は表の focusPolicy を NoFocus にし、表を押しても欄から抜けないようにしている。
 - 行は id で追う。id が df の index になるので、途中に行を入れても本体のマスク(index ラベル)がずれない。
@@ -48,6 +59,7 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
 - 選択の起点は currentIndex のまま、広げた先は GridView._extent。
 
 ## コマンド
+- 画面のテストは tests/driver.py の Driver(フィクスチャ drive)で、マウスとキーから動かす。
 - テスト: bash scripts/run_tests.sh(pytest を1つのプロセスで回してもよいが、ウィンドウが溜まって遅くなる)
 - zip: python scripts/build_zip.py --all
 
@@ -58,6 +70,7 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
 - 入れない: グラフ、マクロ、ピボット、スピル配列数式、外部ブック参照、図形・画像。2D グリッドは v1.0 に入れない
 
 ## 現状
+- `feat/v1.0`: 書式、並べ替え、検索・置換、行と列の固定を実装。残りはフィルタ(絞り込んだままプロットしたときの動きをユーザーと決めてから)。
 - `main` は v0.2(数式あり。2026-12-24 に合流、未リリース)。数式の無い v0.1 はタグ `before-formulas`。
   v0.1 だけを先に出すことになったら、このタグから枝を作る。
 - v0.2 の関数は、本物の Excel 16 に 550 式を計算させて突き合わせた(違いは 16 桁目以降の丸めなど数件)。
