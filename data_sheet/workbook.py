@@ -9,7 +9,7 @@
 from collections import namedtuple
 from dataclasses import dataclass, field
 
-from .formula import Formula, FormulaSyntaxError, formula_text, looks_like_formula, move_formula, parse_formula
+from .formula import Formula, formula_text, looks_like_formula, move_formula, parse_formula
 from .recalc import Engine
 
 HISTORY_LIMIT = 200
@@ -255,18 +255,16 @@ class Workbook:
 
     def read_formula(self, text, row, col):
         """「=…」と書かれた文字の Formula。式でなければ None、読めなければ FormulaSyntaxError。"""
+        return self.formula_from(text, row, col, self.sheet_id_named)
+
+    @staticmethod
+    def formula_from(text, row, col, sheet_id_of):
         if not isinstance(text, str) or not looks_like_formula(text):
             return None
-        return parse_formula(text, row, col, self.sheet_id_named)
+        return parse_formula(text, row, col, sheet_id_of)
 
     def text_of(self, formula, row, col):
         return formula_text(formula, row, col, self.sheet_name)
-
-    def is_formula_text(self, text):
-        try:
-            return self.read_formula(text, 0, 0) is not None
-        except FormulaSyntaxError:
-            return False
 
     def move_references(self, sheet_id, move, place):
         """全部の数式の参照を付け替える。行・列の増減の後に呼び、place は今の番地から前の番地を求める関数。
@@ -346,6 +344,7 @@ class Workbook:
     def _emit(self, changes):
         self.revision += 1
         changes = changes + self.engine.recalculate(changes)
+        changes = [change for change in changes if change.kind != "formulas"]
         for listener in list(self.listeners):
             listener(changes)
 
@@ -377,6 +376,60 @@ class SetCells:
     def _put(self, sheet, block):
         sheet.put_block(self.r0, self.c0, block)
         return [Change("cells", sheet.id, (self.r0, self.r0 + len(block) - 1), (self.c0, self.c0 + len(block[0]) - 1))]
+
+
+class MoveCells:
+    """切り取って貼り付ける。動かした数式は同じ番地を指し続け、動かしたセルを指す数式は新しい場所を指す(Excel と同じ)。"""
+
+    def __init__(self, source, target, text="切り取って貼り付け"):
+        """source は (シートの id, 最初の行, 最後の行, 列の並び)、target は (シートの id, 行, 列)。"""
+        self.source, self.target, self.text = source, target, text
+
+    def do(self, book):
+        (source_id, r0, r1, cols), (target_id, row, col) = self.source, self.target
+        source, target = book.sheet(source_id), book.sheet(target_id)
+        source.ensure_size(r1 + 1, max(cols) + 1)
+        target.ensure_size(row + r1 - r0 + 1, col + len(cols))
+        self._old = target.content_block(row, col, row + r1 - r0, col + len(cols) - 1)
+        self._cut = [source.content_block(r0, c, r1, c) for c in cols]
+        place = {c: col + i for i, c in enumerate(cols)}
+
+        def move(sheet_id, rows, columns):
+            """動かした範囲にすっかり入っている参照だけを動かす。"""
+            if sheet_id == source_id and rows and columns and r0 <= rows[0] and rows[1] <= r1:
+                places = [place.get(c) for c in range(columns[0], columns[1] + 1)] if columns[1] - columns[0] < len(cols) \
+                    else [None]
+                if None not in places and places[-1] - places[0] == len(places) - 1:
+                    return target_id, (rows[0] + row - r0, rows[1] + row - r0), (places[0], places[-1])
+            return sheet_id, rows, columns
+
+        self._formulas = book.move_references(source_id, move, lambda _sheet_id, r, c: (r, c))
+        block = [[_carried(source.content(r, c), (r, c), (row + r - r0, col + i), source_id, target_id)
+                  for i, c in enumerate(cols)] for r in range(r0, r1 + 1)]
+        for c in cols:
+            source.put_block(r0, c, [[None]] * (r1 - r0 + 1))
+        target.put_block(row, col, block)
+        return self._changes()
+
+    def undo(self, book):
+        (source_id, r0, _r1, cols), (target_id, row, col) = self.source, self.target
+        book.sheet(target_id).put_block(row, col, self._old)
+        for c, cells in zip(cols, self._cut):
+            book.sheet(source_id).put_block(r0, c, cells)
+        book.restore_formulas(self._formulas)
+        return self._changes()
+
+    def _changes(self):
+        (source_id, r0, r1, cols), (target_id, row, col) = self.source, self.target
+        changes = [Change("cells", source_id, (r0, r1), (c, c)) for c in cols]
+        changes.append(Change("cells", target_id, (row, row + r1 - r0), (col, col + len(cols) - 1)))
+        return changes + ([Change("formulas", 0)] if self._formulas else [])
+
+
+def _carried(content, old, new, old_sheet, new_sheet):
+    if type(content) is not Formula:
+        return content
+    return move_formula(content, old, new, old_sheet, new_sheet, lambda *place: place)
 
 
 class SetNames:

@@ -271,6 +271,56 @@ class _Parser:
             raise FormulaSyntaxError(f"「{self.tokens[self.at][2]}」の前に「)」か「,」が要ります。")
 
 
+# 打っている途中の文字の中の番地
+
+def _reference_matches(text):
+    at, found = 1, []
+    while at < len(text):
+        match = _TOKEN.match(text, at)
+        if match is None:
+            at += 1
+            continue
+        if match.lastgroup in ("area", "columns", "rows", "cell"):
+            found.append(match)
+        at = match.end()
+    return found
+
+
+def references_in(text):
+    """同じシートの番地の [((最初の行, 最後の行) か None, (最初の列, 最後の列) か None)]。書いてある順。"""
+    found = []
+    for match in _reference_matches(_to_ascii(text)):
+        if "!" in match.group():
+            continue
+        ends = [re.fullmatch(r"([A-Z]*)([0-9]*)", end.strip().replace("$", "").upper()).groups()
+                for end in match.group().split(":")]
+        rows = sorted(int(digits) - 1 for _letters, digits in ends) if ends[0][1] else None
+        cols = sorted(column_index(letters) for letters, _digits in ends) if ends[0][0] else None
+        found.append((rows and (rows[0], rows[-1]), cols and (cols[0], cols[-1])))
+    return found
+
+
+def cycle_dollars(text, position):
+    """カーソルの所の番地の $ を A1 → $A$1 → A$1 → $A1 の順に切り替えた (文字, カーソル)。番地でなければ None。"""
+    match = next((m for m in _reference_matches(text) if m.start() <= position <= m.end()), None)
+    if match is None:
+        return None
+    prefix, bang, body = match.group().rpartition("!")
+    ends = body.split(":")
+    marks = [("$" if end.strip().startswith("$") else "", "$" if "$" in end.strip()[1:] else "") for end in ends]
+    order = [("", ""), ("$", "$"), ("", "$"), ("$", "")]
+    if match.lastgroup in ("columns", "rows"):
+        following = ("", "") if marks[0][0] else ("$", "")
+    else:
+        following = order[(order.index(marks[0]) + 1) % 4]
+    changed = []
+    for end in ends:
+        letters, digits = re.fullmatch(r"([A-Za-z]*)([0-9]*)", end.strip().replace("$", "")).groups()
+        changed.append(following[0] + letters + following[1] + digits)
+    made = prefix + bang + ":".join(changed)
+    return text[:match.start()] + made + text[match.end():], match.start() + len(made)
+
+
 # 位置
 
 def bounds(reference, row, col):
@@ -339,7 +389,7 @@ def move_formula(formula, old, new, own_sheet, new_sheet, move):
                 else:
                     sheet, rows, cols = target
                     # シート名の無い参照は、式と同じシートにある間は無いまま
-                    keep = part.sheet is None and sheet == new_sheet
+                    keep = sheet == new_sheet and (part.sheet is None or own_sheet != new_sheet)
                     replaced = _placed(part, None if keep else sheet, rows, cols, *new)
             else:
                 replaced = BadRef()

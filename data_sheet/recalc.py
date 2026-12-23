@@ -15,6 +15,7 @@ from .functions import (
 )
 from .values import CellError
 
+NAMES = FUNCTIONS.keys() | {"ROW", "COLUMN"}  # 計算できる関数。この2つはセルの位置が要るので、ここで計算する
 _FEW = 64          # これより短い範囲は、numpy の写しを作らずにそのまま読む
 _NONE = 1 << 60
 _MANY_PASSES = 40  # 同じ Group がこれだけ伸び続けたら、全部を計算し直す(互いに1行ずつ読み合う列など)
@@ -456,7 +457,7 @@ class Engine:
         from .workbook import Change
         if not any(change.kind != "names" for change in changes):
             return []
-        structural = any(change.kind in ("rows", "columns", "sheets") for change in changes)
+        structural = any(change.kind in ("rows", "columns", "sheets", "formulas") for change in changes)
         if structural or self._groups is None:
             self._build()
         if not structural:

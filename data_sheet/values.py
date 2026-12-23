@@ -19,6 +19,9 @@ class CellError(str):
     __slots__ = ()
 
 
+ERRORS = frozenset(("#DIV/0!", "#VALUE!", "#REF!", "#NUM!", "#NAME?", "#N/A", "#NULL!", "#CIRC!"))
+
+
 def is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
@@ -52,6 +55,8 @@ def parse_text(text):
         return True
     if upper == "FALSE":
         return False
+    if upper in ERRORS:
+        return CellError(upper)
     return text
 
 
@@ -105,7 +110,7 @@ def display_text(value):
 def edit_text(value):
     """編集を始めたときの文字。そのまま確定したら同じ値に戻る形にする。"""
     text = full_text(value)
-    if isinstance(value, str) and parse_text(value) != value:
+    if isinstance(value, str) and (parse_text(value) != value or value[:1] in ("=", "＝")):
         return "'" + value
     return text
 
