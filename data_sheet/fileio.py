@@ -1,4 +1,5 @@
 """ファイルの読み書き。読み込みは1行目を見出しと決めつけず、全部の行をそのままセルに入れる。"""
+import colorsys
 import csv
 import datetime as dt
 import os
@@ -8,8 +9,10 @@ import tempfile
 import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
+from xml.etree import ElementTree
 
 from .address import column_letters
+from .styles import PLAIN, Style, from_excel, normalized
 from .values import ERRORS, CellError, from_foreign, full_text, is_number, parse_text
 
 WHITESPACE = "whitespace"
@@ -33,6 +36,7 @@ class TableData:
     rows: list
     formulas: dict = field(default_factory=dict)  # {(行, 列): 「=…」}。rows には前に計算された値が入る
     unread: int = 0               # 値だけを読んだ数式(複数のセルにまたがる配列数式など)の数
+    styles: dict = field(default_factory=dict)    # {(行, 列): Style}。標準の書式のセルは入れない
     source: str = ""              # 同じファイルのシートどうしは、数式で互いを参照できる
     details: dict = field(default_factory=dict)
 
@@ -166,11 +170,20 @@ def _read_xlsx(path):
     try:
         formulas = openpyxl.load_workbook(path, read_only=True)
         try:
+            local_formats = _read_local_dates(values, formulas)
+            theme = _theme_colors(formulas.loaded_theme)
             for sheet in values.worksheets:
-                rows, found, unread = [], {}, 0
+                rows, found, unread, styles, known = [], {}, 0, {}, {}
                 for row, source in zip(rows_of(values, sheet.title), rows_of(formulas, sheet.title, False)):
                     cells = [_excel_value(value) for value in row]
                     for col, original in enumerate(source):
+                        number = getattr(original, "_style_id", 0)
+                        if number and cells[col] is not None:
+                            style = known.get(number)
+                            if style is None:
+                                style = known[number] = _style_of(original, theme, local_formats.get(number))
+                            if style != PLAIN:
+                                styles[len(rows), col] = style
                         if original.data_type == "f":
                             text = _formula_text(original.value)
                             if text is None:
@@ -180,7 +193,7 @@ def _read_xlsx(path):
                             if cells[col] is None:
                                 cells[col] = ""  # 計算結果の無い数式。空の行として落とさないようにする
                     rows.append(cells)
-                tables.append(TableData(sheet.title, _trim(rows), found, unread, path))
+                tables.append(TableData(sheet.title, _trim(rows), found, unread, styles, path))
         finally:
             formulas.close()
     finally:
@@ -188,6 +201,70 @@ def _read_xlsx(path):
     if not tables:
         raise FileError("表のシートがありません。")
     return tables
+
+
+# 日本語版の Excel が、式を書かずに番号だけで保存する日付の形。openpyxl は知らず、ただの数値として読む
+_LOCAL_DATES = {
+    **dict.fromkeys((27, 30, 36, 50, 57), "yyyy/m/d"), **dict.fromkeys((28, 29, 31, 51, 54, 58), 'yyyy"年"m"月"d"日"'),
+    32: 'h"時"mm"分"', 33: 'h"時"mm"分"ss"秒"', **dict.fromkeys((34, 52, 55), 'yyyy"年"m"月"'),
+    **dict.fromkeys((35, 53, 56), 'm"月"d"日"'),
+}
+
+
+def _read_local_dates(*books):
+    """_LOCAL_DATES の番号のセルを日付として読ませる。{書式の番号: 表示形式} を返す。"""
+    found = {}
+    for book in books:
+        for number, style in enumerate(book._cell_styles):
+            if style.numFmtId in _LOCAL_DATES:
+                found[number] = _LOCAL_DATES[style.numFmtId]
+                book._date_formats.add(number)
+    return found
+
+
+def _theme_colors(source):
+    """テーマの色 (番号順の "rrggbb")。読めなければ空。"""
+    if not source:
+        return []
+    try:
+        scheme = next(e for e in ElementTree.fromstring(source).iter() if e.tag.endswith("}clrScheme"))
+        colors = [entry[0].get("lastClr") or entry[0].get("val") for entry in scheme]
+    except (ElementTree.ParseError, StopIteration, IndexError):
+        return []
+    # 文字と背景の組は、ファイルの並び(暗, 明)と番号(明, 暗)が逆
+    return [colors[i] for i in (1, 0, 3, 2, *range(4, len(colors)))] if len(colors) >= 4 else []
+
+
+def _tinted(color, tint):
+    """tint が正なら白へ、負なら黒へ、明るさだけを寄せる。"""
+    hue, light, saturation = colorsys.rgb_to_hls(*(int(color[i:i + 2], 16) / 255 for i in (0, 2, 4)))
+    light = light * (1 + tint) if tint < 0 else light + (1 - light) * tint
+    return "".join(f"{round(part * 255):02x}" for part in colorsys.hls_to_rgb(hue, light, saturation))
+
+
+def _style_of(cell, theme, local_format):
+    from openpyxl.styles.colors import COLOR_INDEX
+
+    def color_of(color):
+        if color is None:
+            return ""
+        if color.type == "rgb":
+            code = color.rgb[-6:]
+        elif color.type == "theme" and color.theme < len(theme):
+            code = theme[color.theme]
+        elif color.type == "indexed" and color.indexed < len(COLOR_INDEX):
+            code = COLOR_INDEX[color.indexed][-6:]
+        else:
+            return ""
+        return "#" + (_tinted(code, color.tint) if color.tint else code).lower()
+
+    font, fill = cell.font, cell.fill
+    color = color_of(font.color) if font is not None else ""
+    filled = color_of(fill.fgColor) if fill is not None and fill.fill_type == "solid" else ""
+    if color == "#000000" or color == "#ffffff" and not filled:
+        color = ""  # 黒は画面の文字の色に任せる。塗りの読めない白い文字は、見えなくなるので使わない
+    return Style(local_format or from_excel(cell.number_format), bool(font is not None and font.b), color,
+                 "" if filled == "#ffffff" else filled)
 
 
 def _read_xls(path):
@@ -287,20 +364,25 @@ def _fill_results(path, results):
 
 
 def write_xlsx(path, tables):
-    """tables は (シート名, 行のリスト, 見出しの行か None) の並び。セルは値か FormulaCell。"""
+    """tables は (シート名, 行のリスト, 見出しの行か None) の並び。セルは値か FormulaCell。
+
+    4つ目に、行のリストと同じ形の Style の並び(None でもよい)を付けられる。
+    """
+    tables = [(*table, None) if len(table) == 3 else table for table in tables]
     import openpyxl
     from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Font, PatternFill
     from openpyxl.worksheet.formula import ArrayFormula
 
-    for name, rows, names in tables:  # openpyxl は越えても黙って書き、Excel で開けないファイルになる
+    for name, rows, names, _styles in tables:  # openpyxl は越えても黙って書き、Excel で開けないファイルになる
         height = len(rows) + (names is not None)
         width = max([len(row) for row in rows] + [len(names or ())])
         if height > XLSX_MAX_ROWS or width > XLSX_MAX_COLUMNS:
             raise FileError(f"シート「{name}」は {height:,} 行 × {width:,} 列で、Excel の上限"
                             f"({XLSX_MAX_ROWS:,} 行 × {XLSX_MAX_COLUMNS:,} 列)を越えています。csv か txt でエクスポートしてください。")
     book = openpyxl.Workbook(write_only=True)
-    results = {}
-    for index, (name, rows, names) in enumerate(tables, 1):
+    results, fonts, fills = {}, {}, {}
+    for index, (name, rows, names, styles) in enumerate(tables, 1):
         sheet = book.create_sheet(name)
         written_results = results.setdefault(f"xl/worksheets/sheet{index}.xml", [])
 
@@ -331,10 +413,26 @@ def write_xlsx(path, tables):
                 return written
             return value
 
+        def styled(content, style):
+            written = content if hasattr(content, "number_format") else WriteOnlyCell(sheet, value=content)
+            if style.format:
+                written.number_format = normalized(style.format) or "General"  # 読めない形があると、Excel が開けない
+            if style.bold or style.color:
+                written.font = fonts.setdefault((style.bold, style.color), Font(
+                    name="Calibri", size=11, scheme="minor", bold=style.bold, color="FF" + style.color[1:].upper() if style.color else None))
+            if style.fill:
+                written.fill = fills.setdefault(style.fill, PatternFill("solid", fgColor="FF" + style.fill[1:].upper()))
+            return written
+
         if names is not None:
             sheet.append([cell(text) if text else None for text in names])
         for number, row in enumerate(rows, 1 if names is None else 2):
-            sheet.append([cell(value, col, number) for col, value in enumerate(row)])
+            line = [cell(value, col, number) for col, value in enumerate(row)]
+            if styles is not None:
+                for col, style in enumerate(styles[number - (1 if names is None else 2)]):
+                    if style != PLAIN:
+                        line[col] = styled(line[col], style)
+            sheet.append(line)
     with_formulas = any(results.values())
     if with_formulas:
         book.calculation.fullCalcOnLoad = True  # Excel で開いたときに、Excel の計算で入れ直してもらう

@@ -1,4 +1,5 @@
 このフォルダの SVG は Tabler Icons (https://tabler.io/icons)。
+decimal-more / decimal-less / number は、それに合わせてこのプラグインで描いたもの。
 
 MIT License
 

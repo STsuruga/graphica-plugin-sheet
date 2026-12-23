@@ -6,27 +6,31 @@ import datetime as dt
 
 from graphica.plugin import ui
 from PySide6.QtCore import (
-    QAbstractTableModel, QEvent, QItemSelection, QItemSelectionModel, QModelIndex, QPoint, QRect, QSize, Qt, QTimer,
+    QAbstractTableModel, QEvent, QItemSelection, QItemSelectionModel, QModelIndex, QPoint, QPointF, QRect, QSize, Qt, QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen, QRegion
 from PySide6.QtWidgets import (
     QAbstractItemDelegate, QAbstractItemView, QApplication, QHeaderView, QLineEdit, QStyle, QStyledItemDelegate,
-    QStyleOptionHeader, QTableView, QToolTip,
+    QStyleOptionHeader, QStyleOptionViewItem, QTableView, QToolTip,
 )
 
 from . import ranges
 from .address import column_letters
 from .formula_edit import FormulaInput
-from .values import CellError, display_text, edit_text, is_number
+from .styles import PLAIN, formatted
+from .values import CellError, edit_text, is_number
 
 MIN_ROWS, MIN_COLUMNS = 100, 26
 SPARE_ROWS, SPARE_COLUMNS = 50, 5
 DEFAULT_COLUMN_WIDTH = 96
+_FOUND_FILL = "#ffe28a"
 
 _ARROWS = {
     Qt.Key.Key_Up: (-1, 0), Qt.Key.Key_Down: (1, 0), Qt.Key.Key_Left: (0, -1), Qt.Key.Key_Right: (0, 1),
 }
+_EDGE = 6  # 見出しの境目として扱う幅(px)
+_FROZEN_SHARE = 0.7  # 固定した行・列が表に占めてよい割合。残りが無いとスクロールしても何も見えない
 _Select = QItemSelectionModel.SelectionFlag
 # 選択のたびにセルの数だけ聞かれるので、その場で組み立てない
 _CELL_FLAGS = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEditable
@@ -40,6 +44,9 @@ class SheetModel(QAbstractTableModel):
         self.sheet = sheet
         self.edit_cell = lambda row, col, text: None
         self.formula_text = lambda row, col: None  # 数式のセルなら「=…」
+        self.found = frozenset()  # 検索で見つかったセル
+        self._bold = QFont()
+        self._bold.setBold(True)
         self._rows, self._cols = self._wanted_size()
 
     def _wanted_size(self):
@@ -54,7 +61,8 @@ class SheetModel(QAbstractTableModel):
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if role == Qt.ItemDataRole.DisplayRole:
-            return display_text(self.sheet.cell(index.row(), index.column()))
+            row, col = index.row(), index.column()
+            return formatted(self.sheet.cell(row, col), self.sheet.style(row, col).format)
         if role == Qt.ItemDataRole.EditRole:
             return self.content_text(index.row(), index.column())
         if role == Qt.ItemDataRole.TextAlignmentRole:
@@ -62,7 +70,26 @@ class SheetModel(QAbstractTableModel):
             side = Qt.AlignmentFlag.AlignRight if is_number(value) or isinstance(value, dt.datetime) \
                 else Qt.AlignmentFlag.AlignHCenter if isinstance(value, (bool, CellError)) else Qt.AlignmentFlag.AlignLeft
             return side | Qt.AlignmentFlag.AlignVCenter
+        if role == Qt.ItemDataRole.BackgroundRole and (index.row(), index.column()) in self.found:
+            return QColor(_FOUND_FILL)
+        if role in (Qt.ItemDataRole.FontRole, Qt.ItemDataRole.ForegroundRole, Qt.ItemDataRole.BackgroundRole):
+            return self._style_data(index.row(), index.column(), role)
         return None
+
+    def _style_data(self, row, col, role):
+        style = self.sheet.style(row, col)
+        if role == Qt.ItemDataRole.ForegroundRole and (row, col) in self.found:
+            return QColor("#1f1f1f")
+        if style == PLAIN:
+            return None
+        if role == Qt.ItemDataRole.FontRole:
+            return self._bold if style.bold else None
+        if role == Qt.ItemDataRole.BackgroundRole:
+            return QColor(style.fill) if style.fill else None
+        if style.color:
+            return QColor(style.color)
+        # 塗りだけを付けたセルは、画面の配色によらず読める色にする
+        return QColor("#1f1f1f" if QColor(style.fill).lightnessF() > 0.5 else "#ffffff") if style.fill else None
 
     def content_text(self, row, col):
         """編集するときの文字。"""
@@ -107,7 +134,127 @@ class SheetModel(QAbstractTableModel):
         self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, self._cols - 1)
 
 
-class ColumnHeader(QHeaderView):
+def _keep_clear(editor, left, top):
+    """固定した所(左 left、上 top まで)に、編集欄が重ならないようにする。"""
+    x, y = max(left - editor.x(), 0), max(top - editor.y(), 0)
+    if x or y:
+        editor.setMask(QRegion(x, y, 10000, 10000))
+    else:
+        editor.clearMask()
+
+
+class FrozenHeader(QHeaderView):
+    """先頭の frozen 個を、スクロールしても残す見出し。残した所の描画とマウスだけを、ずらして扱う。"""
+
+    def __init__(self, orientation, parent=None):
+        super().__init__(orientation, parent)
+        self.frozen = 0
+        self._anchor = None   # 見出しのドラッグを始めたときのアクティブセル
+        self.resizing = None  # 固定した所の境目をドラッグしている間の (番号, 押した位置, 元の大きさ)
+
+    def frozen_size(self):
+        return self.sectionPosition(self.frozen) if self.frozen else 0
+
+    def _along(self, position):
+        return position.x() if self.orientation() == Qt.Orientation.Horizontal else position.y()
+
+    def logicalIndexAt(self, position):
+        at = int(position if isinstance(position, (int, float)) else self._along(position))
+        return super().logicalIndexAt(at - self.offset() if 0 <= at < self.frozen_size() else at)
+
+    def sectionViewportPosition(self, section):
+        return self.sectionPosition(section) if section < self.frozen else super().sectionViewportPosition(section)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.frozen:
+            return
+        painter = QPainter(self.viewport())
+        horizontal, area = self.orientation() == Qt.Orientation.Horizontal, self.viewport().rect()
+        if self.offset():
+            for section in range(self.frozen):
+                start, size = self.sectionPosition(section), self.sectionSize(section)
+                rect = QRect(start, 0, size, area.height()) if horizontal else QRect(0, start, area.width(), size)
+                painter.save()
+                painter.setClipRect(rect)
+                self.paintSection(painter, rect, section)
+                painter.restore()
+        painter.setPen(QColor(ui.theme_color("text_muted")))
+        edge = self.frozen_size() - 1
+        painter.drawLine(*((edge, 0, edge, area.height()) if horizontal else (0, edge, area.width(), edge)))
+        painter.end()
+
+    def _is_moved(self, at):
+        return 0 <= at < self.frozen_size() and self.offset() > 0
+
+    def _edge_at(self, at):
+        """固定した所の、幅を変えられる境目。押した位置に無ければ None。"""
+        section = self.logicalIndexAt(at)
+        if section < 0 or self.sectionResizeMode(section) != QHeaderView.ResizeMode.Interactive:
+            return None
+        start = self.sectionViewportPosition(section)
+        if start + self.sectionSize(section) - at < _EDGE:
+            return section
+        return section - 1 if at - start < _EDGE and section else None
+
+    def _select(self, handler, event):
+        """見出しでの選択。Qt は固定を知らず、隠れているセルをアクティブにして表を動かすので、後で直す。"""
+        view = self.parent()
+        if not self.frozen and not view.is_frozen():
+            handler(event)
+            return
+        view.setAutoScroll(False)
+        before = view.currentIndex()
+        handler(self._shifted(event))
+        view.setAutoScroll(True)
+        if view.currentIndex() != before:
+            view.show_current_from_header(self.orientation(), self._anchor if event.type() == QEvent.Type.MouseMove else None)
+        if event.type() != QEvent.Type.MouseMove:
+            self._anchor = view.active()
+
+    def _shifted(self, event):
+        """固定した所のマウスの位置を、スクロールで隠れている本来の位置に直す。"""
+        if not self._is_moved(self._along(event.position())):
+            return event
+        shift = self.offset()
+        moved = QPointF(shift, 0) if self.orientation() == Qt.Orientation.Horizontal else QPointF(0, shift)
+        return QMouseEvent(event.type(), event.position() - moved, event.globalPosition(), event.button(),
+                           event.buttons(), event.modifiers())
+
+    def mousePressEvent(self, event):
+        at = self._along(event.position())
+        edge = self._edge_at(at) if self._is_moved(at) and event.button() == Qt.MouseButton.LeftButton else None
+        if edge is not None:
+            self.resizing = (edge, at, self.sectionSize(edge))
+            return
+        self._select(super().mousePressEvent, event)
+
+    def mouseMoveEvent(self, event):
+        at = self._along(event.position())
+        if self.resizing is not None:
+            section, start, size = self.resizing
+            self.resizeSection(section, max(int(size + at - start), self.minimumSectionSize()))
+            return
+        if self._is_moved(at) and not event.buttons():  # Qt は隠れている位置を無視するので、カーソルの形も自分で変える
+            if self._edge_at(at) is not None:
+                self.viewport().setCursor(Qt.CursorShape.SplitHCursor)
+            else:
+                self.viewport().unsetCursor()
+            return
+        self._select(super().mouseMoveEvent, event)
+
+    def mouseReleaseEvent(self, event):
+        if self.resizing is not None:
+            self.resizing = None
+            self.parent().fit_frozen()
+            return
+        super().mouseReleaseEvent(self._shifted(event))
+
+    def mouseDoubleClickEvent(self, event):
+        super().mouseDoubleClickEvent(self._shifted(event))
+
+
+class ColumnHeader(FrozenHeader):
     """上に記号、下に名前。ダブルクリックか F2 で名前を編集し、選んだ列をドラッグすると並べ替える。"""
 
     nameEdited = Signal(int, str)
@@ -160,7 +307,7 @@ class ColumnHeader(QHeaderView):
             painter.drawLine(x, 0, x, self.viewport().height())
 
     def _edge_x(self, column):
-        if column < self.count():
+        if column < self.count() and not (column and column == self.frozen):
             return self.sectionViewportPosition(column)
         return self.sectionViewportPosition(column - 1) + self.sectionSize(column - 1)
 
@@ -177,18 +324,25 @@ class ColumnHeader(QHeaderView):
         self.finish_editing()
         view = self.parent()
         view.scrollTo(self.model().index(max(view.rowAt(0), 0), section))
-        half = self.height() // 2
         editor = QLineEdit(self.viewport())
         editor.setText(self.model().sheet.column_name(section))
         editor.setAccessibleName("列名")
-        editor.setGeometry(QRect(self.sectionViewportPosition(section), half - 2,
-                                 max(self.sectionSize(section), 80), self.height() - half + 2))
         editor.installEventFilter(self)
         editor.setProperty("section", section)
         self._editor = editor
+        self.place_editor()
         editor.show()
         editor.selectAll()
         editor.setFocus()
+
+    def place_editor(self):
+        editor = self._editor
+        if editor is None:
+            return
+        section, half = editor.property("section"), self.height() // 2
+        left = self.sectionViewportPosition(section)
+        editor.setGeometry(QRect(left, half - 2, max(self.sectionSize(section), 80), self.height() - half + 2))
+        _keep_clear(editor, 0 if section < self.frozen else self.frozen_size(), 0)
 
     def finish_editing(self, commit=True):
         editor, self._editor = self._editor, None
@@ -273,6 +427,18 @@ class ColumnHeader(QHeaderView):
 class CellDelegate(QStyledItemDelegate):
     """確定のしかたを Excel に合わせる。打ち始めた編集では矢印キーで確定して移り、F2 の編集では文字の中を動く。"""
 
+    def paint(self, painter, option, index):
+        selected = QStyle.StateFlag.State_Selected
+        if not option.state & selected or index.data(Qt.ItemDataRole.BackgroundRole) is None:
+            super().paint(painter, option, index)
+            return
+        # 塗ったセルは、選んでいる間も塗りの色が分かるようにする(付けた色をその場で確かめられる)
+        option.state &= ~selected
+        super().paint(painter, option, index)
+        shade = QColor(ui.theme_color("accent"))
+        shade.setAlpha(60)
+        painter.fillRect(option.rect, shade)
+
     def createEditor(self, parent, option, index):
         view = self.parent()
         editor = FormulaInput(view, parent)
@@ -298,7 +464,10 @@ class CellDelegate(QStyledItemDelegate):
         super().destroyEditor(editor, index)
 
     def setEditorData(self, editor, index):
-        editor.setText(index.data(Qt.ItemDataRole.EditRole))
+        # 書式の変更などで表が描き直されるたびに呼ばれるので、打っている文字を消さないよう最初の1回だけ入れる
+        if not editor.property("loaded"):
+            editor.setProperty("loaded", True)
+            editor.setText(index.data(Qt.ItemDataRole.EditRole))
 
     def setModelData(self, editor, model, index):
         if editor.text() != index.data(Qt.ItemDataRole.EditRole):
@@ -361,7 +530,12 @@ class GridView(QTableView):
         self._fill_timer.setInterval(50)
         self._fill_timer.timeout.connect(self._scroll_fill)
         self.setMouseTracking(True)  # つまみの上でカーソルの形を変える
+        self._wanted_frozen = (0, 0)
         self.setHorizontalHeader(ColumnHeader(self))
+        self.setVerticalHeader(FrozenHeader(Qt.Orientation.Vertical, self))
+        self.verticalHeader().setSectionsClickable(True)
+        self.verticalHeader().setHighlightSections(True)
+        self.horizontalHeader().sectionResized.connect(lambda *_args: self.fit_frozen())
         self.setModel(model)
         self.setItemDelegate(CellDelegate(self))
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -374,6 +548,7 @@ class GridView(QTableView):
         self.typing = False
         self._extent = None
         self._pressed = QModelIndex()
+        self._drag_point = QPoint()
         self._shift_dragging = False
 
     # 選択
@@ -473,22 +648,201 @@ class GridView(QTableView):
         super().paintEvent(event)
         accent = QColor(ui.theme_color("accent"))
         painter = QPainter(self.viewport())  # 同時に2つ作ると落ちるので、1つを使い回す
-        rect = self.visualRect(self.currentIndex())
-        if rect.isValid():
+        header, side = self.horizontalHeader(), self.verticalHeader()
+        width, height = header.frozen_size(), side.frozen_size()
+        area = self.viewport().rect()
+        # (見える範囲, ずらす量, 固定した行か, 固定した列か)。先に描いたセルが次の区画へはみ出すので、この順で描く
+        panes = [(QRect(width, height, area.width() - width, area.height() - height), 0, 0, False, False)]
+        if height:
+            panes.append((QRect(width, 0, area.width() - width, height), 0, side.offset(), True, False))
+        if width:
+            panes.append((QRect(0, height, width, area.height() - height), header.offset(), 0, False, True))
+        if width and height:
+            panes.append((QRect(0, 0, width, height), header.offset(), side.offset(), True, True))
+        for clip, dx, dy, top, left in panes:
+            painter.save()
+            painter.setClipRect(clip)
+            painter.translate(dx, dy)
+            if top or left:
+                painter.fillRect(clip.translated(-dx, -dy), QColor(ui.theme_color("surface")))
+                self._paint_cells(painter, self._sections(side, top, height, area.height()),
+                                  self._sections(header, left, width, area.width()))
+                painter.setClipRect(clip.translated(-dx, -dy))
+            self._paint_marks(painter, accent)
+            painter.restore()
+        painter.setPen(QColor(ui.theme_color("text_muted")))
+        if height:
+            painter.drawLine(0, height - 1, area.width(), height - 1)
+        if width:
+            painter.drawLine(width - 1, 0, width - 1, area.height())
+        painter.end()
+
+    @staticmethod
+    def _sections(header, frozen, start, end):
+        if frozen:
+            return range(header.frozen)
+        last = header.logicalIndexAt(end - 1)
+        return range(max(header.logicalIndexAt(start), 0), (header.count() if last < 0 else last + 1))
+
+    def _paint_cells(self, painter, rows, cols):
+        """固定した行・列のセル。スクロールした表の上に描き重ねる。"""
+        option = QStyleOptionViewItem()
+        self.initViewItemOption(option)
+        hint = self.style().styleHint(QStyle.StyleHint.SH_Table_GridLineColor, option, self)
+        line, state = QColor.fromRgba(hint & 0xFFFFFFFF), option.state
+        model, chosen, delegate = self.model(), self.selectionModel(), self.itemDelegate()
+        for row in rows:
+            for col in cols:
+                index = model.index(row, col)
+                option.rect = rect = self._place((row, col, row, col))
+                option.state = state | QStyle.StateFlag.State_Selected if chosen.isSelected(index) else state
+                # Qt は半透明の選択の色を、行とセルで2回塗る。普通のセルと同じ濃さにする
+                self.style().drawPrimitive(QStyle.PrimitiveElement.PE_PanelItemViewRow, option, painter, self)
+                delegate.paint(painter, option, index)
+                painter.setPen(line)
+                painter.drawLine(rect.right() + 1, rect.top(), rect.right() + 1, rect.bottom() + 1)
+                painter.drawLine(rect.left(), rect.bottom() + 1, rect.right() + 1, rect.bottom() + 1)
+
+    def _place(self, rect):
+        """固定を考えない、スクロールしたままの位置。描く側が区画ごとにずらす。"""
+        r0, c0, r1, c1 = rect
+        header, side, place = self.horizontalHeader(), self.verticalHeader(), QHeaderView.sectionViewportPosition
+        x, y = place(header, c0), place(side, r0)
+        return QRect(x, y, place(header, c1) + header.sectionSize(c1) - x - 1,
+                     place(side, r1) + side.sectionSize(r1) - y - 1)
+
+    def _paint_marks(self, painter, accent):
+        """アクティブセルの枠、つまみ、数式の参照先、ドラッグ中の範囲。"""
+        if self.currentIndex().isValid():
+            row, col = self.active()
             painter.setPen(QPen(accent, 2))
-            painter.drawRect(rect.adjusted(0, 0, -1, -1))
-        handle = self.handle_point()
-        if handle is not None:
-            half = self._HANDLE // 2
-            square = QRect(handle.x() - half, handle.y() - half, self._HANDLE, self._HANDLE)
+            painter.drawRect(self._place((row, col, row, col)).adjusted(0, 0, -1, -1))
+        if self.handle_point() is not None:
+            corner = self._handle_cell()
+            half, cell = self._HANDLE // 2, self._place((*corner, *corner))
+            square = QRect(cell.right() - half, cell.bottom() - half, self._HANDLE, self._HANDLE)
             painter.fillRect(square.adjusted(-1, -1, 1, 1), QColor(ui.theme_color("surface")))
             painter.fillRect(square, accent)
         if self._formula_input is not None:
             self._paint_references(painter)
         if self._fill_target is not None:
             painter.setPen(QPen(accent, 2, Qt.PenStyle.DashLine))
-            painter.drawRect(self._rect_on_screen(self._fill_target).adjusted(0, 0, -1, -1))
-        painter.end()
+            painter.drawRect(self._place(self._fill_target).adjusted(0, 0, -1, -1))
+
+    # 固定した行と列。同じ表の中で、先頭の行と列の位置だけを読み替える
+
+    def set_frozen(self, rows, cols):
+        self._wanted_frozen = (rows, cols)
+        self.model().grow_to(rows + 1, cols + 1)
+        self.fit_frozen()
+
+    def fit_frozen(self):
+        """表が小さくて入りきらない分は、固定しない。"""
+        if self.horizontalHeader().resizing is not None:
+            return  # ドラッグの途中で固定が外れると、つかんでいる列が飛ぶ
+        for header, wanted, room in ((self.verticalHeader(), self._wanted_frozen[0], self.viewport().height()),
+                                     (self.horizontalHeader(), self._wanted_frozen[1], self.viewport().width())):
+            count = min(wanted, max(header.count() - 1, 0))
+            while count and header.sectionPosition(count) > room * _FROZEN_SHARE:
+                count -= 1
+            changed, header.frozen = count != header.frozen, count
+            if changed:
+                self.viewport().update()
+            if wanted or changed:
+                header.viewport().update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_frozen()
+
+    def is_frozen(self):
+        return bool(self.verticalHeader().frozen or self.horizontalHeader().frozen)
+
+    def show_current_from_header(self, orientation, anchor=None):
+        """見出しで選んだあと、アクティブセルを固定した先頭の行(列)に移し、選んだ列(行)が見えるようにする。
+
+        anchor はドラッグの起点。Qt は今のアクティブセルから範囲を作り直すので、起点に戻しておく。
+        """
+        row, col = self.active()
+        if orientation == Qt.Orientation.Horizontal and self.verticalHeader().frozen:
+            row = 0
+        elif orientation == Qt.Orientation.Vertical and self.horizontalHeader().frozen:
+            col = 0
+        index = self.model().index(row, col)
+        self._set_current_quietly(self.model().index(*anchor) if anchor else index)
+        self.scrollTo(index)
+
+    def setSelection(self, rect, command):
+        """ドラッグの起点は、スクロールして固定した所の裏に入っても、押したセルのままにする。"""
+        start = self._pressed
+        if self._is_dragging() and start.isValid() and self.is_frozen():
+            end = self.indexAt(self._drag_point)
+            if end.isValid():
+                rows, cols = sorted((start.row(), end.row())), sorted((start.column(), end.column()))
+                model = self.model()
+                self.selectionModel().select(QItemSelection(model.index(rows[0], cols[0]),
+                                                            model.index(rows[1], cols[1])), command)
+                return
+        super().setSelection(rect, command)
+
+    def _is_dragging(self):
+        return self.state() == QAbstractItemView.State.DragSelectingState
+
+    def updateEditorGeometries(self):
+        super().updateEditorGeometries()
+        index = self.currentIndex()
+        editor = self.indexWidget(index) if index.isValid() else None
+        if editor is not None:
+            header, side = self.horizontalHeader(), self.verticalHeader()
+            _keep_clear(editor, 0 if index.column() < header.frozen else header.frozen_size(),
+                        0 if index.row() < side.frozen else side.frozen_size())
+
+    def rowAt(self, y):
+        return self.verticalHeader().logicalIndexAt(y)
+
+    def columnAt(self, x):
+        return self.horizontalHeader().logicalIndexAt(x)
+
+    def indexAt(self, point):
+        if not self.is_frozen():
+            return super().indexAt(point)
+        row, col = self.rowAt(point.y()), self.columnAt(point.x())
+        return self.model().index(row, col) if row >= 0 and col >= 0 else QModelIndex()
+
+    def visualRect(self, index):
+        rect = super().visualRect(index)
+        header, side = self.horizontalHeader(), self.verticalHeader()
+        if index.isValid() and (index.row() < side.frozen or index.column() < header.frozen):
+            rect.translate(header.offset() if index.column() < header.frozen else 0,
+                           side.offset() if index.row() < side.frozen else 0)
+        return rect
+
+    def scrollTo(self, index, hint=QAbstractItemView.ScrollHint.EnsureVisible):
+        if not self.is_frozen() or not index.isValid():
+            super().scrollTo(index, hint)
+            return
+        header, side = self.horizontalHeader(), self.verticalHeader()
+        across, down = self.horizontalScrollBar(), self.verticalScrollBar()
+        x, y = across.value(), down.value()
+        super().scrollTo(index, hint)
+        # 固定した行・列はいつも見えているので動かさない。ほかのセルは、固定した所の下に隠れないようにする
+        if index.column() < header.frozen:
+            across.setValue(x)
+        else:
+            across.setValue(min(across.value(), header.sectionPosition(index.column()) - header.frozen_size()))
+        if index.row() < side.frozen:
+            down.setValue(y)
+        else:
+            down.setValue(min(down.value(), index.row() - side.frozen))
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        if self.is_frozen():  # 画面の絵をずらすだけでは、固定した所も一緒に動いてしまう
+            self.viewport().update()
+            self.horizontalHeader().viewport().update()
+            self.verticalHeader().viewport().update()
+            self.updateEditorGeometries()
+            self.horizontalHeader().place_editor()
 
     # 数式を打っている間、表を押して番地を入れる
 
@@ -539,7 +893,7 @@ class GridView(QTableView):
             (r0, r1), (c0, c1) = rows or (0, model.rowCount() - 1), cols or (0, model.columnCount() - 1)
             if r0 >= model.rowCount() or c0 >= model.columnCount():
                 continue
-            rect = self._rect_on_screen((r0, c0, min(r1, model.rowCount() - 1), min(c1, model.columnCount() - 1)))
+            rect = self._place((r0, c0, min(r1, model.rowCount() - 1), min(c1, model.columnCount() - 1)))
             color = QColor(name)
             painter.setPen(QPen(color, 2))
             painter.drawRect(rect.adjusted(0, 0, -1, -1))
@@ -624,7 +978,8 @@ class GridView(QTableView):
             filled = [c for c in range(sheet.column_count) if sheet.cell(row, c) is not None]
             return row, max(filled, default=col)
         if key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown) and not ctrl:
-            page = max(self.viewport().height() // self.verticalHeader().defaultSectionSize() - 1, 1)
+            side = self.verticalHeader()
+            page = max((self.viewport().height() - side.frozen_size()) // side.defaultSectionSize() - 1, 1)
             moved = row + (page if key == Qt.Key.Key_PageDown else -page)
             return min(max(moved, 0), self.model().rowCount() - 1), col
         return None
@@ -655,14 +1010,24 @@ class GridView(QTableView):
 
     # つまみ(フィルハンドル)
 
-    def handle_point(self):
-        """つまみの中心。列全体・行全体や、離れた範囲の選択では出さない。"""
+    def _handle_cell(self):
+        """つまみを出すセル。列全体・行全体や、離れた範囲の選択では出さない。"""
         rects = self.rects()
         if len(rects) != 1 or self.is_whole_columns() or self.is_whole_rows():
             return None
-        _r0, _c0, r1, c1 = rects[0]
-        corner = self.visualRect(self.model().index(r1, c1))
+        return rects[0][2:]
+
+    def handle_point(self):
+        """画面に見えている、つまみの中心。"""
+        cell = self._handle_cell()
+        if cell is None:
+            return None
+        corner = self.visualRect(self.model().index(*cell))
         point = QPoint(corner.right(), corner.bottom())
+        header, side = self.horizontalHeader(), self.verticalHeader()
+        if (cell[0] >= side.frozen and point.y() < side.frozen_size()) or \
+                (cell[1] >= header.frozen and point.x() < header.frozen_size()):
+            return None  # 固定した行・列の下に隠れている
         return point if corner.isValid() and self.viewport().rect().contains(point) else None
 
     def _on_fill_handle(self, position):
@@ -771,6 +1136,7 @@ class GridView(QTableView):
                 self.viewport().setCursor(Qt.CursorShape.CrossCursor)
             else:
                 self.viewport().unsetCursor()
+        self._drag_point = position
         if self._shift_dragging:
             index = self.indexAt(event.position().toPoint())
             if index.isValid():

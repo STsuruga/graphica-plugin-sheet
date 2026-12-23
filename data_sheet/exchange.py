@@ -9,13 +9,16 @@ from .values import CellError, is_number
 
 
 def attach_formulas(book, tables, sheets):
-    """読んだ数式を、まだブックに入れていないシートに付ける。計算できない数式は、入っていた値のままにする。
+    """読んだ数式と書式を、まだブックに入れていないシートに付ける。計算できない数式は、入っていた値のままにする。
 
     (付けた数式 [(シート, 行, 列, 前の計算結果)], 値のままにした数)を返す。
     """
     attached, kept = [], 0
     for table, sheet in zip(tables, sheets):
         kept += table.unread
+        for (row, col), style in table.styles.items():
+            if col < sheet.column_count and row < sheet.row_count:
+                sheet.columns[col].styles[sheet.row_ids[row]] = style
         # 名前が重なって変わっていても、ファイルの中の名前で探せるようにする
         ids = {t.name.casefold(): s.id for t, s in zip(tables, sheets) if t.source == table.source}
         for (row, col), text in table.formulas.items():
@@ -95,5 +98,6 @@ def tables_to_write(book, parts, with_names, with_formulas):
             return value
         return FormulaCell(formula_text(moved, *target, book.sheet_name), value, needs_array(formula))
 
-    return [(sheet.name, [[write(sheet, r, c) for c in cols] for r in range(r0, r1 + 1)], names[sheet.id])
+    return [(sheet.name, [[write(sheet, r, c) for c in cols] for r in range(r0, r1 + 1)], names[sheet.id],
+             sheet.style_block(range(r0, r1 + 1), cols))
             for sheet, (r0, r1), cols in parts]

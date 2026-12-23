@@ -1160,8 +1160,34 @@ def _textjoin(separator, skip, *args):
     return to_text(_single(separator)).join([t for t in texts if t] if to_bool(_single(skip)) else texts)
 
 
-_DATE_CODES = re.compile(r"yyyy|yy|mmmm|mmm|mm|m|dd|d|hh|h|ss|s|\"[^\"]*\"|\\.|.", re.IGNORECASE | re.DOTALL)
+# 表示形式。"…" と \x は、解釈しない文字
+_LITERALS = re.compile(r'"([^"]*)"|\\(.)', re.DOTALL)
+_DATE_CODES = re.compile(r"am/pm|aaaa|aaa|y+|m+|d+|h+|s+(?:\.0+)?|.", re.IGNORECASE | re.DOTALL)
+_DATE_PIECE = re.compile(r"am/pm|aaaa?|[ymdh]+|s+(?:\.0+)?", re.IGNORECASE)
 _NUMBER_CODE = re.compile(r"([^0#?.]*)([0#?,]*)(?:(\.)([0#?]*))?(?:(E)([+-])(0+))?(%?)([^0#?]*)", re.DOTALL)
+_WEEKDAYS = "月火水木金土日"
+
+
+def protect(code):
+    """解釈しない文字を、ほかと混ざらない文字に置き換える。(置き換えた文字, 元に戻す関数)。"""
+    kept = []
+
+    def keep(match):
+        text = match.group(1) if match.group(1) is not None else match.group(2)
+        kept.extend(text)
+        return "".join(chr(0xE000 + len(kept) - len(text) + i) for i in range(len(text)))
+
+    code = _LITERALS.sub(keep, code)
+
+    def restore(text):
+        return "".join(kept[ord(ch) - 0xE000] if 0 <= ord(ch) - 0xE000 < len(kept) else ch for ch in text)
+
+    return code, restore
+
+
+def is_date_code(code):
+    """protect した表示形式が日付か(0.0 nm のような単位と見分ける)。"""
+    return bool(_DATE_PIECE.search(code)) and not re.search("[0#?]", re.sub(r"(?i)s\.0+", "s", code))
 
 
 @define("TEXT", "値, 表示形式")
@@ -1174,14 +1200,19 @@ def _text(value, code):
     number = to_number(value)
     if code.upper() in ("GENERAL", "G/標準", "@", ""):
         return number_text(number) if code else ""
-    if re.search(r"[ymdhs]", re.sub(r'"[^"]*"', "", code), re.IGNORECASE) and not re.search("[0#]", code):
-        return _date_format(moment_of(number), code)
-    match = _NUMBER_CODE.fullmatch(code.replace('"', "").replace("\\", ""))
+    code, restore = protect(code)
+    if is_date_code(code):
+        return restore(_date_format(moment_of(number), code))
+    match = _NUMBER_CODE.fullmatch(code)
     if match is None or ";" in code:
         raise Problem(VALUE)
     head, whole, _point, decimals, exponent, sign, digits, percent, tail = match.groups()
     places, optional = len(decimals or ""), len((decimals or "")) - len((decimals or "").rstrip("#?"))
-    number = number * 100 if percent else number
+    # 数字の後ろのカンマは、1つごとに 1/1000 で見せる
+    scale = len(tail) - len(tail.lstrip(",")) + len(whole) - len(whole.rstrip(","))
+    whole, tail = whole.rstrip(","), tail.lstrip(",")
+    number = number * 100 if percent or "%" in head + tail else number
+    number = number / 1000 ** scale if scale else number
     if exponent:
         body, power_of_ten = f"{abs(number):.{places}E}".split("E")
         shown = int(power_of_ten)
@@ -1197,29 +1228,42 @@ def _text(value, code):
         least = whole.count("0")
         integer = "" if integer == "0" and least == 0 else integer.zfill(least)
         body = integer + dot + rest
-    return ("-" if number < 0 and re.search("[1-9]", body) else "") + head + body + (percent or "") + tail
+    return ("-" if number < 0 and re.search("[1-9]", body) else "") + restore(head) + body + (percent or "") + restore(tail)
 
 
 def _date_format(moment, code):
-    if "s" in re.sub(r'"[^"]*"', "", code).lower():
+    """code は protect したもの。"""
+    if "s" in code.lower() and not re.search(r"(?i)s\.0", code):
         moment = _to_second(moment)
-    pieces, previous = _DATE_CODES.findall(code), ""
-    made = []
-    for i, piece in enumerate(pieces):
-        lower = piece.lower()
-        following = next((p.lower() for p in pieces[i + 1:] if p[0].lower() in "ymdhs"), "")
-        if lower in ("m", "mm") and (previous.startswith("h") or following.startswith("s")):
-            made.append(f"{moment.minute:0{len(piece)}d}")
-        elif lower in ("mmm", "mmmm"):
-            made.append(moment.strftime("%b" if len(piece) == 3 else "%B"))
-        elif lower == "yy":
-            made.append(f"{moment.year % 100:02d}")
-        elif lower in ("yyyy", "m", "mm", "d", "dd", "h", "hh", "s", "ss"):
-            value = {"y": moment.year, "m": moment.month, "d": moment.day, "h": moment.hour, "s": moment.second}[lower[0]]
-            made.append(f"{value:0{len(piece)}d}")
+    pieces = _DATE_CODES.findall(code)
+    codes = [p.lower() for p in pieces]
+    half_day = "am/pm" in codes
+    made, previous = [], ""
+    for i, (piece, lower) in enumerate(zip(pieces, codes)):
+        kind, size = lower[0], len(lower)
+        following = next((p for p in codes[i + 1:] if p[0] in "ymdhs"), "")
+        if lower == "am/pm":
+            made.append("AM" if moment.hour < 12 else "PM")
+        elif lower in ("aaa", "aaaa"):
+            made.append(_WEEKDAYS[moment.weekday()] + ("曜日" if size == 4 else ""))
+        elif kind == "m" and size < 3 and (previous.startswith("h") or following.startswith("s")):
+            made.append(f"{moment.minute:0{size}d}")
+        elif kind == "m" and size > 2:
+            made.append(moment.strftime("%B" if size == 4 else "%b"))
+        elif kind == "d" and size > 2:
+            made.append(moment.strftime("%a" if size == 3 else "%A"))
+        elif kind == "y":
+            made.append(f"{moment.year % 100:02d}" if size < 3 else f"{moment.year:04d}")
+        elif kind == "s" and "." in lower:
+            whole, _dot, places = lower.partition(".")
+            made.append(f"{moment.second:0{min(len(whole), 2)}d}." + f"{moment.microsecond:06d}".ljust(len(places), "0")[:len(places)])
+        elif kind in "mdhs" and _DATE_PIECE.fullmatch(lower):
+            hour = (moment.hour % 12 or 12) if half_day else moment.hour
+            value = {"m": moment.month, "d": moment.day, "h": hour, "s": moment.second}[kind]
+            made.append(f"{value:0{min(size, 2)}d}")
         else:
-            made.append(piece[1:] if piece[0] == "\\" else piece.strip('"') if len(piece) > 1 else piece)
-        if lower[0] in "ymdhs" and piece[0] not in '"\\':
+            made.append(piece)
+        if kind in "ymdhs":
             previous = lower
     return "".join(made)
 

@@ -3,6 +3,7 @@ import datetime as dt
 
 from .address import cell_label
 from .formula import FormulaSyntaxError, bounds, inside
+from .styles import PLAIN, Style
 from .values import ERRORS, CellError
 from .workbook import Column, Link, LinkColumn, Sheet, Workbook
 
@@ -38,14 +39,45 @@ def _encode_formulas(book, sheet, col, column):
         if home is None:
             entries.extend([book.text_of(formula, row, col), row, [row, 1]] for row in rows)
             continue
-        runs = []
-        for row in rows:
-            if runs and row == runs[-2] + runs[-1]:
-                runs[-1] += 1
-            else:
-                runs += [row, 1]
-        entries.append([book.text_of(formula, home, col), home, runs])
+        entries.append([book.text_of(formula, home, col), home, _runs(rows)])
     return entries
+
+
+def _runs(rows):
+    """昇順の番号を [始まり, 数, …] にする。"""
+    runs = []
+    for row in rows:
+        if runs and row == runs[-2] + runs[-1]:
+            runs[-1] += 1
+        else:
+            runs += [row, 1]
+    return runs
+
+
+def _encode_styles(sheet, columns):
+    """使っている書式の一覧を返し、列の側にはその番号を書く。書式を知らない版は、この項目を読み飛ばす。"""
+    known = {PLAIN: 0}
+    for column, data in zip(sheet.columns, columns):
+        rows_of = {}
+        for row, row_id in enumerate(sheet.row_ids):
+            style = column.styles.get(row_id)
+            if style is not None:
+                rows_of.setdefault(style, []).append(row)
+        if column.style != PLAIN or rows_of:
+            data["style"] = [known.setdefault(column.style, len(known)),
+                             [[known.setdefault(style, len(known)), _runs(rows)] for style, rows in rows_of.items()]]
+    return [style._asdict() for style in known]
+
+
+def _decode_styles(sheet, data):
+    known = [Style(**{name: entry[name] for name in Style._fields if name in entry}) for entry in data["styles"]]
+    for column, stored in zip(sheet.columns, data["columns"]):
+        if "style" in stored:
+            whole, entries = stored["style"]
+            column.style = known[whole]
+            for number, runs in entries:
+                for start, count in zip(runs[::2], runs[1::2]):
+                    column.styles.update(dict.fromkeys(sheet.row_ids[start:start + count], known[number]))
 
 
 def _all_inside(formula, row, col):
@@ -83,6 +115,10 @@ def to_data(book):
         for col, column in enumerate(sheet.columns):
             if column.formulas:
                 data["columns"][col]["formulas"] = _encode_formulas(book, sheet, col, column)
+        if any(sheet.frozen):
+            data["frozen"] = list(sheet.frozen)
+        if sheet.has_styles():
+            data["styles"] = _encode_styles(sheet, data["columns"])
         if sheet.row_ids != list(range(sheet.row_count)):
             data["row_ids"] = list(sheet.row_ids)
         sheets.append(data)
@@ -110,7 +146,7 @@ def from_data(data):
             [LinkColumn(c["id"], c["name"], c.get("title", ""), c.get("raw", False)) for c in entry["columns"]],
             entry["first"], entry["last"], entry["header"], entry.get("dataset_name", ""),
         ) for entry in data["links"]]
-    except (KeyError, TypeError, ValueError, AttributeError) as e:
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
         raise StorageError("プロジェクトに入っているシートのデータが壊れています。") from e
     book = Workbook(sheets, links)
     try:
@@ -135,6 +171,11 @@ def _sheet(data):
         cells = [_decode(value) for value in entry["cells"]]
         cells.extend([None] * (rows - len(cells)))
         sheet.columns.append(Column(entry["id"], entry["name"], cells))
+    if "frozen" in data:
+        rows, cols = data["frozen"]
+        sheet.frozen = (max(int(rows), 0), max(int(cols), 0))
+    if "styles" in data:
+        _decode_styles(sheet, data)
     sheet.next_row_id = max(data["next_row"], max(sheet.row_ids, default=-1) + 1)
     sheet.next_column_id = max(data["next_column"], max((c.id for c in sheet.columns), default=-1) + 1)
     return sheet
