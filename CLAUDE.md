@@ -10,8 +10,8 @@ Graphica(https://github.com/STsuruga/Graphica)用プラグイン P-116 データ
 - このリポジトリ専用。Graphica 本体とほかのプラグインは変更しない。足りない拡張点は、ユーザーの了承を得て本体の Issue とハブの note に書く。
 - 本体から import するのは graphica.plugin / graphica.plugin.testing と、画面では graphica.plugin.ui だけ。操作は ctx を通す。
 - 依存は本体同梱のパッケージのみ。プラグイン内は相対 import。数式の評価(v0.2)に eval / exec を使わない。
-- ボタンは buttons.IconButton(アイコンと枠付き。文字だけのボタンは押せる場所に見えないので使わない)。
-  主ボタンは本体の QSS が見る動的プロパティ primaryButton を付けているだけで、本体で名前が変わっても普通のボタンになる。
+- ボタンは buttons.IconButton。ユーザーと決めた見た目: 文字だけにしない(押せる場所に見えない)、線で囲まない(やぼったい)。
+  薄い面+灰色のアイコンで示し、濃い塗り(primary)は1つの画面に1つだけ(プロット)。
 - アイコンは Tabler Icons(MIT)を icons/ に同梱する。本体の icon_utils は内部なので使わない。
 - ウィンドウ(トップレベル)に `_toast` という名前を持たせない。本体の show_toast が同じ名前の属性を使う。
 - 画面の言い方は本体と Excel にそろえる(エクスポート、列名、連動)。

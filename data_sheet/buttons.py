@@ -3,7 +3,7 @@ import os
 
 from graphica.plugin import ui
 from PySide6.QtCore import QByteArray, QEvent, QRectF, QSize, Qt
-from PySide6.QtGui import QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QPushButton
 
@@ -27,28 +27,59 @@ def load_icon(name, color):
     return icon
 
 
-class IconButton(QPushButton):
-    """primary なら強調の色で塗る(本体の QSS が見るプロパティ)。それ以外は枠付きの普通のボタン。"""
+def mix(front, back, amount):
+    """テーマの色 front を back に amount(0〜1)だけ混ぜた色。"""
+    a, b = QColor(ui.theme_color(front)), QColor(ui.theme_color(back))
+    return QColor(*(round(y + (x - y) * amount) for x, y in zip(a.getRgb()[:3], b.getRgb()[:3]))).name()
 
-    def __init__(self, text, icon_name, slot, primary=False, tool_tip="", parent=None):
+
+def _look(role):
+    """(地, ホバー, 押下, 文字, アイコン)の色。線で囲まず、地の濃さだけで押せる場所だと分かるようにする。"""
+    if role == "primary":
+        return (mix("accent", "surface", 1), mix("accent", "surface", 0.88), mix("accent", "surface", 0.78),
+                ui.theme_color("on_accent"), ui.theme_color("on_accent"))
+    if role in ("soft", "soft_main"):  # 色の付いた帯や、ダイアログの灰色の地の上。暗い配色では、帯より明るくしないと凹んで見える
+        dark = QColor(ui.theme_color("surface")).lightness() < 128
+        base, hover, pressed = (0.20, 0.28, 0.36) if dark else (0, 0.10, 0.18)
+        front = "text_secondary" if dark else "accent"
+        main = role == "soft_main"
+        return (mix(front, "surface", base), mix(front, "surface", hover), mix(front, "surface", pressed),
+                ui.theme_color("accent_fg" if main else "text_primary"),
+                ui.theme_color("accent_fg" if main else "text_secondary"))
+    return (mix("text_secondary", "surface", 0.10), mix("text_secondary", "surface", 0.17),
+            mix("text_secondary", "surface", 0.25), ui.theme_color("text_primary"), ui.theme_color("text_secondary"))
+
+
+class IconButton(QPushButton):
+    """role は "primary"(1つの画面に1つだけ)、"tonal"、"soft"、"soft_main"。色はテーマに追従する。"""
+
+    def __init__(self, text, icon_name, slot, role="tonal", tool_tip="", parent=None):
         super().__init__(text, parent)
-        self._icon_name, self._primary, self._icon_color = icon_name, primary, None
-        if primary:
-            self.setProperty("primaryButton", True)
+        self._icon_name, self._role, self._colors = icon_name, role, None
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setIconSize(QSize(_SIZE + _GAP, _SIZE))
         self.setAutoDefault(False)
         self.setToolTip(tool_tip)
         self.clicked.connect(lambda: slot())
-        self._update_icon()
+        self._apply_colors()
 
-    def _update_icon(self):
-        color = ui.theme_color("on_accent" if self._primary else "accent_fg")
-        if color != self._icon_color:
-            self._icon_color = color
-            self.setIcon(load_icon(self._icon_name, color))
+    def _apply_colors(self):
+        colors = _look(self._role)
+        if colors == self._colors:
+            return
+        self._colors = colors  # setStyleSheet も changeEvent を呼ぶので、先に覚える
+        base, hover, pressed, text, icon = colors
+        weight = 600 if self._role in ("primary", "soft_main") else 400
+        self.setStyleSheet(
+            f"QPushButton {{ background: {base}; color: {text}; border: 1px solid {base}; border-radius: 6px;"
+            f" padding: 0 11px 0 9px; min-height: 26px; max-height: 26px; font-weight: {weight}; }}"
+            f"QPushButton:hover {{ background: {hover}; border-color: {hover}; }}"
+            f"QPushButton:pressed {{ background: {pressed}; border-color: {pressed}; }}"
+            f"QPushButton:focus {{ border-color: {ui.theme_color('accent')}; }}"
+            f"QPushButton:disabled {{ color: {ui.theme_color('text_muted')}; }}")
+        self.setIcon(load_icon(self._icon_name, icon))
 
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() in (QEvent.Type.StyleChange, QEvent.Type.PaletteChange):
-            self._update_icon()
+            self._apply_colors()

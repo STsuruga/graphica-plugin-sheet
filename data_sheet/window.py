@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 
 from . import fileio, frames, links, ranges, storage
 from .address import cell_label, column_letters, range_label
-from .buttons import IconButton
+from .buttons import IconButton, mix
 from .dialogs import DatasetsDialog, ExportDialog, LinksDialog, PlotDialog, TextOptionsDialog
 from .grid import DEFAULT_COLUMN_WIDTH, GridView, SheetModel
 from .values import display_text, from_foreign, parse_text
@@ -28,33 +28,45 @@ _READ_FILTER = "表のファイル (*.csv *.txt *.tsv *.dat *.xlsx *.xlsm *.xls)
 _STATISTICS_DELAY_MS = 60
 
 
-class NoticeBar(QWidget):
-    """表の上に出す知らせ。buttons は (文字, アイコン, 押したときの関数)で、最初の1つを強調する。"""
+class HeaderBar(QWidget):
+    """メニューの下の帯。左に操作、右に主ボタン。"""
 
-    def __init__(self, buttons, parent=None, primary=True):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.row = QHBoxLayout(self)
+        self.row.setContentsMargins(10, 7, 10, 8)
+        self.row.setSpacing(6)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(ui.theme_color("surface")))
+
+
+class NoticeBar(QWidget):
+    """表の上に出す知らせ。buttons は (文字, アイコン, 押したときの関数)で、最初の1つを勧める。"""
+
+    def __init__(self, buttons, parent=None, recommend=True):
         super().__init__(parent)
         row = QHBoxLayout(self)
-        row.setContentsMargins(22, 9, 14, 9)
-        row.setSpacing(8)
+        row.setContentsMargins(22, 6, 16, 14)
+        row.setSpacing(6)
         self.label = QLabel()
         self.label.setWordWrap(True)
         row.addWidget(self.label, 1)
         self.buttons = []
         for text, icon, slot in buttons:
-            button = IconButton(text, icon, slot, primary=primary and not self.buttons)
+            button = IconButton(text, icon, slot, role="soft_main" if recommend and not self.buttons else "soft")
             row.addWidget(button)
             self.buttons.append(button)
         self.hide()
 
     def paintEvent(self, _event):
         painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(ui.theme_color("surface")))
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        area = self.rect().adjusted(8, 4, -8, -4)
-        painter.setBrush(QColor(ui.theme_color("surface_2")))
-        painter.drawRoundedRect(area, 8, 8)
-        painter.setBrush(QColor(ui.theme_color("accent")))
-        painter.drawRoundedRect(area.x() + 5, area.y() + 8, 3, area.height() - 16, 1.5, 1.5)
+        painter.setBrush(QColor(mix("accent", "surface", 0.10)))
+        painter.drawRoundedRect(self.rect().adjusted(10, 0, -10, -8), 8, 8)
 
     def set_text(self, text):
         self.label.setText(text or "")
@@ -95,7 +107,7 @@ class SheetWindow(QWidget):
         self.conflict_bar = NoticeBar((("シートに反映", "download", self._take_conflict),
                                        ("シートの値に戻す", "arrow-back-up", self._restore_conflict),
                                        ("連動を解除", "unlink", self._cut_conflict)), self)
-        self.stale_bar = NoticeBar((("閉じる", "x", lambda: self.manager.dismiss_stale()),), self, primary=False)
+        self.stale_bar = NoticeBar((("閉じる", "x", lambda: self.manager.dismiss_stale()),), self, recommend=False)
         self.locked_bar = NoticeBar((), self)
 
         self.tabs = QTabBar(self)
@@ -119,7 +131,7 @@ class SheetWindow(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.setMenuBar(self.menu_bar)
-        layout.addLayout(self.toolbar)
+        layout.addWidget(self.header_bar)
         for bar in (self.locked_bar, self.conflict_bar, self.stale_bar):
             layout.addWidget(bar)
         layout.addWidget(self.grid, 1)
@@ -148,7 +160,7 @@ class SheetWindow(QWidget):
     def _build_actions(self):
         self.menu_bar = QMenuBar(self)
         self.menu_bar.setNativeMenuBar(False)
-        self.toolbar = QHBoxLayout()
+        self.header_bar = HeaderBar(self)
         self.actions_by_name = {}
         std = QKeySequence.StandardKey
         menus = (
@@ -217,16 +229,14 @@ class SheetWindow(QWidget):
         self.actions_by_name["redo"].setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
         self.actions_by_name["insert"].setShortcuts([QKeySequence("Ctrl++"), QKeySequence("Ctrl+Shift++"),
                                                      QKeySequence("Ctrl+Shift+;")])
-        self.toolbar.setContentsMargins(8, 7, 14, 7)
-        self.toolbar.setSpacing(8)
         for text, icon, slot, tip in (
                 ("開く", "folder", self.open_files, "csv / txt / xlsx などを開く(Ctrl+O)"),
                 ("エクスポート", "file-export", self.export, "csv / xlsx に保存(Ctrl+S)"),
                 ("連動", "link", self.show_links, "グラフのデータセットとの連動を管理")):
-            self.toolbar.addWidget(IconButton(text, icon, slot, tool_tip=tip))
-        self.toolbar.addStretch(1)
-        self.toolbar.addWidget(IconButton("選択範囲をプロット", "chart-line", self.plot_selection, primary=True,
-                                          tool_tip="選んだ列からグラフを作る(Ctrl+Enter)"))
+            self.header_bar.row.addWidget(IconButton(text, icon, slot, tool_tip=tip))
+        self.header_bar.row.addStretch(1)
+        self.header_bar.row.addWidget(IconButton("プロット", "chart-line", self.plot_selection, role="primary",
+                                                 tool_tip="選択範囲からグラフを作る(Ctrl+Enter)"))
 
     def _popup(self, names, position):
         menu = QMenu(self)

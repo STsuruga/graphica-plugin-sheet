@@ -2,7 +2,7 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
-    QListWidget, QListWidgetItem, QPushButton, QRadioButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QListWidget, QListWidgetItem, QRadioButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
 from . import fileio, frames, links
@@ -132,11 +132,10 @@ class LinksDialog(QDialog):
         self.table.itemSelectionChanged.connect(self._update_buttons)
         layout.addWidget(self.table, 1)
         row = QHBoxLayout()
-        self.show_button = IconButton("範囲を表示", "pointer", self._show)
-        self.cut_button = IconButton("連動を解除", "unlink", self._cut)
+        self.show_button = IconButton("範囲を表示", "pointer", self._show, role="soft")
+        self.cut_button = IconButton("連動を解除", "unlink", self._cut, role="soft")
         self.cut_button.setToolTip("データセットはグラフに残ります。以後、シートの編集は反映されません")
-        close = QPushButton("閉じる")
-        close.clicked.connect(self.accept)
+        close = IconButton("閉じる", "x", self.accept, role="soft")
         for widget in (self.show_button, self.cut_button):
             row.addWidget(widget)
         row.addStretch(1)
