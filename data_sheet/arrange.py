@@ -1,11 +1,13 @@
 """並べ替えと、検索・置換。Qt にも本体にも依存しない。"""
 import datetime as dt
 import re
+import unicodedata
+from functools import lru_cache
 
 from .functions import serial
 from .styles import PLAIN, formatted
 from .values import CellError, is_number
-from .workbook import Group, PutStyles, SetCells, SortRows
+from .workbook import Group, PutStyles, SortCells, SortRows
 
 
 def region_around(sheet, row, col):
@@ -47,6 +49,19 @@ def has_heading(sheet, rect):
     return any(is_number(sheet.cell(r0 + 1, c)) or isinstance(sheet.cell(r0 + 1, c), dt.datetime) for c, _value in top)
 
 
+_SYMBOLS = " _!\"#$%&()*,./:;?@[\\]^`{|}~+<=>"  # Excel が比べる順。どれも数字と文字より前
+_KATAKANA = {code: code + 0x60 for code in range(0x3041, 0x3097)}
+
+
+@lru_cache(maxsize=100_000)
+def _text_key(text):
+    """Excel に近い文字の順: 全角と半角、ひらがなとカタカナ、アクセントの違いと、- と ' は後回しにして比べる。"""
+    whole = unicodedata.normalize("NFKC", text).casefold()
+    plain = "".join(ch for ch in unicodedata.normalize("NFKD", whole.translate(_KATAKANA))
+                    if not unicodedata.combining(ch) and ch not in "-'")
+    return [(0, _SYMBOLS.index(ch)) if ch in _SYMBOLS else (1, ord(ch)) for ch in plain], whole
+
+
 def _key(value):
     """Excel の昇順: 数値と日付、文字、真偽値、エラー。"""
     if type(value) is CellError:
@@ -54,7 +69,7 @@ def _key(value):
     if isinstance(value, bool):
         return 2, value
     if isinstance(value, str):
-        return 1, value.casefold()
+        return 1, _text_key(value)
     return 0, serial(value) if isinstance(value, dt.datetime) else value
 
 
@@ -83,7 +98,7 @@ def sort_command(sheet, rect, keys):
                 for c, column in enumerate(sheet.columns) if not c0 <= c <= c1 and not moving.isdisjoint(column.styles)]
         return Group([command, *kept], command.text) if kept else command  # 範囲の外の書式は、元の場所に残す
     cols = range(c0, c1 + 1)
-    commands = [SetCells(sheet.id, r0, c0, [[sheet.content(row, c) for c in cols] for row in order])]
+    commands = [SortCells(sheet.id, r0, c0, [[sheet.content(row, c) for c in cols] for row in order], order)]
     styles = sheet.style_block(order, cols)
     if styles is not None:
         commands.append(PutStyles(sheet.id, r0, c0, styles))

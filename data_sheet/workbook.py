@@ -16,7 +16,8 @@ from .styles import PLAIN
 HISTORY_LIMIT = 200
 
 # kind: "cells"(rows / cols の範囲の値)、"names"(列の名前)、"rows" / "columns"(行・列の増減や移動)、"sheets"
-Change = namedtuple("Change", "kind sheet_id rows cols", defaults=(None, None))
+# moved は、並べ替えで中身だけが動いたときの {元の行の id: 移った先の行の id}
+Change = namedtuple("Change", "kind sheet_id rows cols moved", defaults=(None, None, None))
 
 
 @dataclass
@@ -238,13 +239,14 @@ class Workbook:
             self.sheets.append(sheet)
             self.active_id = sheet.id
 
-    def create_sheet(self, name=None, rows=(), names=(), row_ids=None):
+    def create_sheet(self, name=None, rows=(), names=(), row_ids=None, replacing=None):
         """ブックにはまだ入れない(AddSheet で入れる)。"""
-        sheet = Sheet.from_rows(self.next_sheet_id, self.unique_sheet_name(name), list(rows), names, row_ids)
+        sheet = Sheet.from_rows(self.next_sheet_id, self.unique_sheet_name(name, replacing), list(rows), names, row_ids)
         self.next_sheet_id += 1
         return sheet
 
     def unique_sheet_name(self, name=None, ignore=None):
+        """ignore は、これから消すか名前を変えるシート。"""
         used = {s.name.lower() for s in self.sheets if s is not ignore}
         if name is None:
             number = 1
@@ -397,6 +399,27 @@ class SetCells:
     def _put(self, sheet, block):
         sheet.put_block(self.r0, self.c0, block)
         return [Change("cells", sheet.id, (self.r0, self.r0 + len(block) - 1), (self.c0, self.c0 + len(block[0]) - 1))]
+
+
+class SortCells(SetCells):
+    """範囲の中身だけを並べ替える。order は、新しい順に並べた元の行の番号。"""
+
+    def __init__(self, sheet_id, r0, c0, block, order, text="並べ替え"):
+        super().__init__(sheet_id, r0, c0, block, text)
+        self.order = order
+
+    def do(self, book):
+        return self._with_moves(book, super().do(book), False)
+
+    def undo(self, book):
+        return self._with_moves(book, super().undo(book), True)
+
+    def _with_moves(self, book, changes, back):
+        ids = book.sheet(self.sheet_id).row_ids
+        moved = {ids[row]: ids[self.r0 + i] for i, row in enumerate(self.order)}
+        if back:
+            moved = {new: old for old, new in moved.items()}
+        return [change._replace(moved=moved) for change in changes]
 
 
 class _StyleCommand:

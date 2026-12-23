@@ -118,11 +118,24 @@ class LinkManager:
         affected = [link for link in self.book.links if any(self._touches(link, change) for change in changes)]
         if not affected:
             return
+        for change in changes:
+            if change.moved:
+                self._move_masks(affected, change)
         for link in affected:
             if self.state(link) != CONFLICT:
                 self.states[link.dataset_id] = self._current_state(link, self.dataset(link))
         self.push([link for link in affected if self.state(link) == OK])
         self.on_state()
+
+    def _move_masks(self, links, change):
+        """並べ替えで中身だけが動いたとき、本体で除外した点が同じデータに付いていくようにする。"""
+        for link in links:
+            ds, sheet = self.dataset(link), self.book.sheet(link.sheet_id)
+            if ds is None or change.sheet_id != link.sheet_id or not ds.masked_row_indices or self.state(link) != OK:
+                continue
+            cols = [sheet.column_index(c.column_id) for c in link.columns if c.column_id is not None]
+            if all(col is not None and change.cols[0] <= col <= change.cols[1] for col in cols):
+                ds.masked_row_indices = [change.moved.get(label, label) for label in ds.masked_row_indices]
 
     def _touches(self, link, change):
         if change.sheet_id != link.sheet_id:

@@ -77,3 +77,10 @@ def test_find():
     assert arrange.find_all(sheet, text, "sample", whole=True) == [(1, 0)]
     assert arrange.find_all(sheet, text, "25") == [(0, 1), (1, 1), (2, 0)]
     assert arrange.find_all(sheet, text, "b1:") == [(2, 0)] and arrange.find_all(sheet, text, "") == []
+
+
+def test_texts_are_sorted_like_excel():
+    values = ["B12", "B-12", "B-2", "é", "f", "e", "い", "ア", "あ", "２", "1", "_x", "a"]
+    _book, sheet = make([[v] for v in values])
+    assert [values[r] for r in arrange.sorted_rows(sheet, 0, len(values) - 1, [(0, False)])] == \
+        ["_x", "1", "２", "a", "B-12", "B12", "B-2", "e", "é", "f", "あ", "ア", "い"]
