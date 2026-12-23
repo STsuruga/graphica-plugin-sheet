@@ -15,6 +15,7 @@ from .address import cell_label, column_letters, range_label
 from .buttons import IconButton, mix
 from .dialogs import DatasetsDialog, ExportDialog, LinksDialog, PlotDialog, TextOptionsDialog
 from .grid import DEFAULT_COLUMN_WIDTH, GridView, SheetModel
+from .taskbar import show_in_taskbar
 from .values import display_text, from_foreign, parse_text
 from .workbook import (
     AddSheet, DeleteColumns, DeleteRows, Group, InsertColumns, InsertRows, MoveColumns, MoveSheet, RemoveSheet,
@@ -943,6 +944,9 @@ def open_window(ctx):
     window = parent.findChild(SheetWindow, options=Qt.FindChildOption.FindDirectChildrenOnly) if parent else None
     if window is None:
         window = SheetWindow(ctx)
+        show_in_taskbar(window)
+    if window.isMinimized():
+        window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized)
     window.show()
     window.raise_()
     window.activateWindow()
