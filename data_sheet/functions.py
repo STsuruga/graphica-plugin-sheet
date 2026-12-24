@@ -8,6 +8,7 @@ import random
 import re
 import statistics
 from bisect import bisect_left
+from decimal import ROUND_HALF_UP, Context, Decimal
 
 import numpy as np
 
@@ -104,6 +105,33 @@ def to_int(value):
     return math.floor(to_number(value))
 
 
+def digits15(number):
+    """有効 15 桁に丸めた値。Excel は、比べるときと整数に切り捨てるときに、この桁までしか見ない。"""
+    return float(f"{number:.15g}")
+
+
+def whole(number):
+    """INT の切り捨て。0.29*100 = 28.999999999999996 を 28 にしない。
+
+    1E15 からは、丸めると 1 の位が消えるので丸めない(Excel も同じ)。
+    """
+    size = abs(number)
+    if size >= 1e15:
+        return math.floor(number)
+    return math.floor(math.copysign(math.floor(size + 0.5), number) if size >= 1e14 else digits15(number))
+
+
+_SLACK = 2 ** -22  # Excel が、位置や個数の引数を整数とみなす幅
+
+
+def to_whole(value):
+    """位置や個数の引数。0.3/0.1 = 2.9999999999999996 は 3 とみなす。
+
+    Excel でも関数によって違い、MID・REPT・CHOOSE・COMBIN などは端数をそのまま切り捨てる(to_int)。
+    """
+    return math.floor(to_number(value) + _SLACK)
+
+
 def to_text(value):
     if type(value) is CellError:
         raise Problem(value)
@@ -170,8 +198,10 @@ def compare(a, b):
     (kind_a, x), (kind_b, y) = _order(a), _order(b)
     if kind_a != kind_b:
         return -1 if kind_a < kind_b else 1
-    if x == y or (kind_a == 0 and abs(x - y) <= 1e-15 * max(abs(x), abs(y))):  # 0.1+0.2 と 0.3 は等しい
+    if x == y:
         return 0
+    if kind_a == 0 and abs(x - y) <= 1.1e-14 * max(abs(x), abs(y)) and digits15(x) == digits15(y):
+        return 0  # 0.1+0.2 と 0.3 は等しい
     return -1 if x < y else 1
 
 
@@ -345,15 +375,24 @@ _math("ACOSH", math.acosh)
 _math("ATANH", math.atanh)
 _math("DEGREES", math.degrees, "ラジアン")
 _math("RADIANS", math.radians, "度")
-_math("INT", math.floor)
-_math("FACT", lambda x: math.factorial(int(x)) if x <= 170 else math.inf)
-_math("COMBIN", lambda n, k: math.comb(int(n), int(k)), "総数, 選ぶ数")
-_math("PERMUT", lambda n, k: math.perm(int(n), int(k)), "総数, 選ぶ数")
+_math("INT", whole)
+_math("FACT", lambda x: math.factorial(math.floor(x + _SLACK)) if 0 <= x < 171 - _SLACK else math.nan)
+
+
+def _ways(function):
+    def run(n, k):
+        n, k = int(n), int(k)
+        return function(n, k) if k <= n else math.nan
+    return run
+
+
+_math("COMBIN", _ways(math.comb), "総数, 選ぶ数")
+_math("PERMUT", _ways(math.perm), "総数, 選ぶ数")
 _math("QUOTIENT", lambda a, b: math.trunc(a / b), "割られる数, 割る数")
 _math("ERF ERF.PRECISE", math.erf)
 _math("ERFC ERFC.PRECISE", math.erfc)
 _math("GAMMA", math.gamma)
-_math("GAMMALN GAMMALN.PRECISE", math.lgamma)
+_math("GAMMALN GAMMALN.PRECISE", lambda x: math.lgamma(x) if x > 0 else math.nan)
 _math("EVEN", lambda x: math.copysign(math.ceil(abs(x) / 2) * 2, x))
 _math("ODD", lambda x: math.copysign(max(math.ceil((abs(x) - 1) / 2) * 2 + 1, 1), x))
 define("POWER", "数値, 指数")(power)
@@ -383,7 +422,11 @@ def _rounded(x, digits, how):
     return math.copysign(float(f"{how(scaled) / 10.0 ** digits:.15g}"), x)
 
 
-define("ROUND", "数値, 桁数")(lambda x, d: _rounded(x, d, lambda v: math.floor(v + 0.5)))
+def _places(digits):
+    return int(digits + math.copysign(_SLACK, digits))
+
+
+define("ROUND", "数値, 桁数")(lambda x, d: _rounded(x, _places(to_number(d)), lambda v: math.floor(v + 0.5)))
 define("ROUNDUP", "数値, 桁数")(lambda x, d: _rounded(x, d, math.ceil))
 define("ROUNDDOWN", "数値, 桁数")(lambda x, d: _rounded(x, d, math.floor))
 define("TRUNC", "数値, [桁数]")(lambda x, d=0: _rounded(x, d, math.floor))
@@ -510,10 +553,17 @@ _aggregate("KURT", _kurt, 4)
 
 @define("MODE MODE.SNGL", "数値, …", "table")
 def _mode(*args):
-    values, counts = np.unique(np.asarray(_flatten(args), dtype=float), return_counts=True)
+    numbers = []
+    for arg in args:  # 同じ回数なら先に出た値。広い範囲の numbers() は列ごとに並ぶので、行ごとの cells() から読む
+        if isinstance(arg, Table):
+            numbers.extend(arg.numbers() if arg.width == 1 else _numbers_in(arg.cells()))
+        else:
+            numbers.append(to_number(arg))
+    numbers = np.asarray(numbers, dtype=float)
+    values, first, counts = np.unique(numbers, return_index=True, return_counts=True)
     if len(values) == 0 or counts.max() < 2:
         raise Problem(NA)
-    return float(values[counts.argmax()])
+    return float(numbers[first[counts == counts.max()].min()])
 
 
 @define("COUNT", "値, …", "table")
@@ -541,10 +591,10 @@ define("COUNTBLANK", "範囲", "table")(
 
 def _nth(largest):
     def run(values, k):
-        numbers, k = sorted(_flatten([values]), reverse=largest), math.ceil(to_number(_single(k)))
+        numbers, k = sorted(_flatten([values]), reverse=largest), to_number(_single(k))
         if not 1 <= k <= len(numbers):
             raise Problem(NUM)
-        return checked(numbers[k - 1])
+        return checked(numbers[(math.ceil(k) if largest else math.floor(k)) - 1])
     return run
 
 
@@ -661,8 +711,9 @@ def _normal(x, mean, sd, cumulative):
     x, mean, sd = to_number(x), to_number(mean), to_number(sd)
     if sd <= 0:
         raise Problem(NUM)
-    dist = statistics.NormalDist(mean, sd)
-    return dist.cdf(x) if to_bool(cumulative) else dist.pdf(x)
+    if to_bool(cumulative):
+        return math.erfc((mean - x) / (sd * math.sqrt(2))) / 2  # NormalDist.cdf は、下の端で桁落ちして 0 になる
+    return statistics.NormalDist(mean, sd).pdf(x)
 
 
 def _normal_inverse(p, mean=0, sd=1):
@@ -715,6 +766,8 @@ def _criterion(condition):
     """「">=5"」「"試料*"」などの条件を、値が合うかを返す関数にする。"""
     if isinstance(condition, Table):
         condition = _single(condition)
+    if is_number(condition):
+        return _equal_number(condition)
     if not isinstance(condition, str) or type(condition) is CellError:
         target = 0 if condition is None else condition
         return lambda v: v is not None and type(v) is not CellError and _same_kind(v, target) and compare(v, target) == 0
@@ -731,10 +784,17 @@ def _criterion(condition):
         def matches(v):
             return isinstance(v, str) and type(v) is not CellError and pattern.fullmatch(v) is not None
     else:
-        def matches(v):
-            v = parse_text(v) if isinstance(v, str) and type(v) is not CellError else v
-            return v is not None and type(v) is not CellError and _same_kind(v, target) and compare(v, target) == 0
+        matches = _equal_number(target, read_text=op != "<>" or not is_number(target))
     return (lambda v: not matches(v)) if op == "<>" else matches
+
+
+def _equal_number(target, read_text=True):
+    """target と等しいか。Excel は、文字として入った数字も等しいとみなす(「<>」で除くのは本当の数値だけ)。"""
+    def matches(v):
+        if read_text and isinstance(v, str) and type(v) is not CellError:
+            v = parse_text(v)
+        return v is not None and type(v) is not CellError and _same_kind(v, target) and compare(v, target) == 0
+    return matches
 
 
 def _same_kind(a, b):
@@ -888,8 +948,8 @@ _is("ISLOGICAL", lambda v: type(v) is bool)
 _is("ISERROR", lambda v: type(v) is CellError)
 _is("ISERR", lambda v: type(v) is CellError and v != NA)
 _is("ISNA", lambda v: type(v) is CellError and v == NA)
-_is("ISEVEN", lambda v: math.trunc(to_number(v)) % 2 == 0)
-_is("ISODD", lambda v: math.trunc(to_number(v)) % 2 == 1)
+_is("ISEVEN", lambda v: int(abs(to_number(v)) + 1e-10) % 2 == 0)
+_is("ISODD", lambda v: int(abs(to_number(v)) + 1e-10) % 2 == 1)
 
 
 @define("NA", "")
@@ -922,6 +982,7 @@ def _line_cells(table):
 
 
 def _exact(value, cells, table=None):
+    """値の等しい最初の位置。「=」と違い、15 桁に丸めずに比べる(Excel と同じ)。"""
     if type(value) is CellError:
         raise Problem(value)
     if isinstance(value, str) and any(ch in value for ch in "*?~"):
@@ -931,7 +992,7 @@ def _exact(value, cells, table=None):
     if find is not None:
         return find(value)
     return next((i for i, v in enumerate(cells) if v is not None and type(v) is not CellError
-                 and _same_kind(v, value) and compare(v, value) == 0), None)
+                 and _order(v) == _order(value)), None)
 
 
 def _approximate(value, cells, descending=False):
@@ -961,9 +1022,9 @@ def _match(value, table, mode=1):
 
 @define("INDEX", "範囲, 行の番号, [列の番号]", "table")
 def _index(table, row, *rest):
-    table, row = _table(table), to_int(_single(row))
+    table, row = _table(table), to_whole(_single(row))
     if rest:
-        col = to_int(_single(rest[0]))
+        col = to_whole(_single(rest[0]))
     elif table.height == 1:
         row, col = 1, row
     elif table.width == 1:
@@ -983,7 +1044,7 @@ def _index(table, row, *rest):
 
 def _lookup_table(vertical):
     def run(value, table, number, near=True):
-        table, number, value = _table(table), to_int(_single(number)), _single(value)
+        table, number, value = _table(table), to_whole(_single(number)), _single(value)
         size, depth = (table.height, table.width) if vertical else (table.width, table.height)
         if number < 1:
             raise Problem(VALUE)
@@ -1034,7 +1095,7 @@ def _xlookup(value, table, results, missing=None, mode=0):
         found = _exact(value, cells, table)
     if found is None and mode in (-1, 1):
         usable = [(v, i) for i, v in enumerate(cells) if v is not None and type(v) is not CellError and _same_kind(v, value)
-                  and compare(v, value) * mode > 0]
+                  and (_order(v) > _order(value) if mode > 0 else _order(v) < _order(value))]
         found = min(usable, key=lambda pair: abs(to_number(pair[0]) - to_number(value)))[1] if usable else None
     if found is None:
         if missing is None:
@@ -1055,15 +1116,15 @@ define("COLUMNS", "範囲", "table")(lambda a: float(_table(a).width))
 
 # 文字
 
-def _length(value, default=1):
-    count = default if value is None else to_int(value)
+def _length(value, read=to_int):
+    count = 1 if value is None else read(value)
     if count < 0:
         raise Problem(VALUE)
     return count
 
 
 define("LEN", "文字")(lambda t: float(len(to_text(t))))
-define("LEFT", "文字, [数]")(lambda t, n=1: to_text(t)[:_length(n)])
+define("LEFT", "文字, [数]")(lambda t, n=1: to_text(t)[:_length(n, to_whole)])
 define("UPPER", "文字")(lambda t: to_text(t).upper())
 define("LOWER", "文字")(lambda t: to_text(t).lower())
 define("PROPER", "文字")(lambda t: re.sub(r"[^\W\d_]+", lambda m: m.group().capitalize(), to_text(t)))
@@ -1092,7 +1153,7 @@ def _code(text):
 
 @define("RIGHT", "文字, [数]")
 def _right(text, count=1):
-    text, count = to_text(text), _length(count)
+    text, count = to_text(text), _length(count, to_whole)
     return text[max(len(text) - count, 0):]
 
 
@@ -1106,7 +1167,7 @@ def _mid(text, start, count):
 
 def _finder(wild):
     def run(what, text, start=1):
-        what, text, start = to_text(what), to_text(text), to_int(start)
+        what, text, start = to_text(what), to_text(text), to_whole(start)
         if start < 1 or start > len(text) + 1:
             raise Problem(VALUE)
         if wild:
@@ -1131,7 +1192,7 @@ def _substitute(text, old, new, which=None):
         return text
     if which is None:
         return text.replace(old, new)
-    pieces, which = text.split(old), to_int(which)
+    pieces, which = text.split(old), to_whole(which)
     if which < 1:
         raise Problem(VALUE)
     if which >= len(pieces):
@@ -1141,10 +1202,10 @@ def _substitute(text, old, new, which=None):
 
 @define("REPLACE", "文字, 開始位置, 数, 置き換える文字")
 def _replace(text, start, count, new):
-    text, start = to_text(text), to_int(start)
+    text, start = to_text(text), to_whole(start)
     if start < 1:
         raise Problem(VALUE)
-    return text[:start - 1] + to_text(new) + text[start - 1 + _length(count):]
+    return text[:start - 1] + to_text(new) + text[start - 1 + _length(count, to_whole):]
 
 
 def _texts(args):
@@ -1165,6 +1226,8 @@ _LITERALS = re.compile(r'"([^"]*)"|\\(.)', re.DOTALL)
 _DATE_CODES = re.compile(r"am/pm|aaaa|aaa|y+|m+|d+|h+|s+(?:\.0+)?|.", re.IGNORECASE | re.DOTALL)
 _DATE_PIECE = re.compile(r"am/pm|aaaa?|[ymdh]+|s+(?:\.0+)?", re.IGNORECASE)
 _NUMBER_CODE = re.compile(r"([^0#?.]*)([0#?,]*)(?:(\.)([0#?]*))?(?:(E)([+-])(0+))?(%?)([^0#?]*)", re.DOTALL)
+_ELAPSED = re.compile(r"\[(h+|m+|s+)\]", re.IGNORECASE)
+_ELAPSED_CODES = re.compile(r"\[(?:h+|m+|s+)\](?:\.0+)?|am/pm|[yda]+|h+|m+|s+(?:\.0+)?|.", re.IGNORECASE | re.DOTALL)
 _WEEKDAYS = "月火水木金土日"
 
 
@@ -1201,7 +1264,11 @@ def _text(value, code):
     if code.upper() in ("GENERAL", "G/標準", "@", ""):
         return number_text(number) if code else ""
     code, restore = protect(code)
+    if _ELAPSED.search(code):
+        return restore(_elapsed_format(number, code))
     if is_date_code(code):
+        if number < 0:
+            raise Problem(VALUE)
         return restore(_date_format(moment_of(number), code))
     match = _NUMBER_CODE.fullmatch(code)
     if match is None or ";" in code:
@@ -1214,27 +1281,82 @@ def _text(value, code):
     number = number * 100 if percent or "%" in head + tail else number
     number = number / 1000 ** scale if scale else number
     if exponent:
-        body, power_of_ten = f"{abs(number):.{places}E}".split("E")
-        shown = int(power_of_ten)
-        body += "E" + ("-" if shown < 0 else "+" if sign == "+" else "") + str(abs(shown)).zfill(len(digits))
+        body, shown = _scientific(abs(number), whole, places)
+        body = _without_zeros(body, optional) + "E" + ("-" if shown < 0 else "+" if sign == "+" else "") + str(abs(shown)).zfill(len(digits))
     else:
         rounded = _rounded(abs(number), places, lambda v: math.floor(v + 0.5))
         body = f"{rounded:{',' if ',' in whole else ''}.{places}f}"
-        integer, dot, rest = body.partition(".")
-        for _ in range(optional):
-            if not rest.endswith("0"):
-                break
-            rest = rest[:-1]
+        integer, dot, rest = _without_zeros(body, optional).partition(".")
         least = whole.count("0")
         integer = "" if integer == "0" and least == 0 else integer.zfill(least)
         body = integer + dot + rest
     return ("-" if number < 0 and re.search("[1-9]", body) else "") + restore(head) + body + (percent or "") + restore(tail)
 
 
+def _without_zeros(body, optional):
+    """小数の終わりの 0 を、optional(# の桁の数)個まで落とす。"""
+    integer, dot, rest = body.partition(".")
+    for _ in range(optional):
+        if not rest.endswith("0"):
+            break
+        rest = rest[:-1]
+    return integer + dot + rest
+
+
+_HALF_UP = Context(prec=400, rounding=ROUND_HALF_UP)
+
+
+def _scientific(number, whole, places):
+    """指数の形の (仮数, 指数)。整数部の桁が n 個(##0 なら 3)なら、指数は n の倍数にする。"""
+    slots = whole.replace(",", "") or "0"
+    size, value = len(slots), Decimal(f"{number:.14E}")
+
+    def mantissa(shown):
+        return value.scaleb(-shown).quantize(Decimal(1).scaleb(-places), context=_HALF_UP)
+
+    shown = value.adjusted() // size * size if number else 0
+    if mantissa(shown) >= 10 ** size:  # 丸めて桁が増えた(999.95 → 1.0E+3)
+        shown += size
+    integer, dot, rest = f"{mantissa(shown):f}".partition(".")
+    if not number:
+        integer = "0" * size  # 0 だけは、# の桁も 0 で埋まる
+    integer = "".join({"0": "0", "?": " "}.get(slot, "") for slot in slots[:size - len(integer)]) + integer
+    if "," in whole:
+        integer = re.sub(r"(?<=\d)(?=(?:\d{3})+$)", ",", integer)
+    return integer + dot + rest, shown
+
+
+def _elapsed_format(number, code):
+    """[h]:mm など、24 時間や 60 分を越えて数える時間。code は protect したもの。"""
+    pieces = [piece.lower() if len(piece) > 1 or piece in "hmsHMS" else piece for piece in _ELAPSED_CODES.findall(code)]
+    counted = [piece for piece in pieces if piece[0] == "[" and len(piece) > 1]
+    others = [piece for piece in pieces if piece[0] in "hms"]
+    smaller = {"h": "ms", "m": "s", "s": ""}[counted[0][1]]
+    if len(counted) > 1 or any(piece[0] not in smaller or len(piece.partition(".")[0]) > 2 for piece in others) \
+            or any(piece[0] in "ydaYDA0#?;" for piece in pieces):
+        raise Problem(VALUE)
+    places = max(len(piece.partition(".")[2]) for piece in counted + others)
+    if number < 0 and (others or places):
+        raise Problem(VALUE)
+    seconds, part = divmod(math.floor(abs(number) * 86400 * 10 ** places + 0.5), 10 ** places)
+    made = []
+    for piece in pieces:
+        if piece not in counted and piece not in others:
+            made.append(piece)
+            continue
+        letters, _dot, zeros = piece.partition(".")
+        letters = letters.strip("[]")
+        value = seconds // {"h": 3600, "m": 60, "s": 1}[letters[0]]
+        value = value if piece in counted else value % 60
+        made.append(f"{value:0{len(letters)}d}" + (f".{part // 10 ** (places - len(zeros)):0{len(zeros)}d}" if zeros else ""))
+    return ("-" if number < 0 else "") + "".join(made)
+
+
 def _date_format(moment, code):
-    """code は protect したもの。"""
-    if "s" in code.lower() and not re.search(r"(?i)s\.0", code):
-        moment = _to_second(moment)
+    """code は protect したもの。時刻は、見せる桁(小数が無ければ秒)に丸める。"""
+    places = max((len(piece.partition(".")[2]) for piece in _DATE_CODES.findall(code) if piece[0] in "sS"), default=0)
+    if places < 6:
+        moment += dt.timedelta(microseconds=5 * 10 ** (5 - places))
     pieces = _DATE_CODES.findall(code)
     codes = [p.lower() for p in pieces]
     half_day = "am/pm" in codes
@@ -1295,7 +1417,7 @@ def _month_shift(moment, months):
 
 @define("DATE", "年, 月, 日")
 def _date(year, month, day):
-    year, month, day = to_int(year), to_int(month), to_int(day)
+    year, month, day = to_int(year), to_whole(month), to_whole(day)
     year += 1900 if 0 <= year < 1900 else 0
     year, month = year + (month - 1) // 12, (month - 1) % 12 + 1
     return dt.datetime(year, month, 1) + dt.timedelta(days=day - 1)
@@ -1310,14 +1432,16 @@ define("HOUR", "時刻")(lambda d: float(_to_second(d).hour))
 define("MINUTE", "時刻")(lambda d: float(_to_second(d).minute))
 define("SECOND", "時刻")(lambda d: float(_to_second(d).second))
 define("TIME", "時, 分, 秒")(
-    lambda h, m, s: (to_int(h) * 3600 + to_int(m) * 60 + to_int(s)) % 86400 / 86400)
+    lambda h, m, s: (to_whole(h) * 3600 + to_whole(m) * 60 + to_whole(s)) % 86400 / 86400)
 define("DAYS", "終わりの日付, 始めの日付")(lambda b, a: float((to_moment(b).date() - to_moment(a).date()).days))
 define("DATEVALUE", "文字")(lambda t: to_moment(t).replace(hour=0, minute=0, second=0, microsecond=0))
 
 
 @define("WEEKDAY", "日付, [種類(1で日曜が1)]")
 def _weekday(value, kind=1):
-    monday, kind = to_moment(value).weekday(), to_int(kind)
+    monday, kind = to_moment(value).weekday(), to_whole(kind)
+    if 11 <= kind <= 17:  # 11 は月曜、17 は日曜が 1
+        return float((monday - (kind - 11)) % 7 + 1)
     if kind not in (1, 2, 3):
         raise Problem(NUM)
     return float({1: (monday + 1) % 7 + 1, 2: monday + 1, 3: monday}[kind])

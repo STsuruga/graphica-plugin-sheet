@@ -4,6 +4,7 @@
 「どの式がこのセルを読むか」を式の数だけ調べずに済む。
 """
 import datetime as dt
+import math
 from bisect import bisect_left, bisect_right, insort
 
 import numpy as np
@@ -146,6 +147,12 @@ def _key(value):
     return _order(value)
 
 
+def _cancelled(result, a, b):
+    """足し算・引き算の結果が、桁落ちで残った端数だけか。Excel は、2 進で 50 桁以上小さくなったら 0 とみなす。"""
+    size = max(abs(a), abs(b))
+    return abs(result) < size * 2e-15 and math.frexp(size)[1] - math.frexp(result)[1] >= 50
+
+
 # 式を、行の番号を受け取って値を返す関数にする
 
 class _Compiler:
@@ -155,7 +162,9 @@ class _Compiler:
         self.refs, self.sheet_id, self.col = group.formula.refs, group.sheet_id, group.col
 
     def compile(self):
-        body = self.node(self.group.formula.tree)
+        tree = self.group.formula.tree
+        # 0.1+0.2-0.3 が 5.55E-17 ではなく 0 になるのは、式の最後の計算のときだけ(Excel と同じ)
+        body = self._bin(tree, False, last=True) if tree[0] == "bin" and tree[1] in "+-" else self.node(tree)
 
         def run(row):
             try:
@@ -242,7 +251,7 @@ class _Compiler:
             return function(value)
         return run
 
-    def _bin(self, tree, _as_table):
+    def _bin(self, tree, _as_table, last=False):
         op, left, right = tree[1], self.node(tree[2]), self.node(tree[3])
         function = OPERATORS[op]
 
@@ -262,10 +271,13 @@ class _Compiler:
             if type(a) is float and type(b) is float:
                 result = quick(a, b)
                 if -1e300 < result < 1e300:
-                    return result
+                    return 0.0 if last and result and _cancelled(result, a, b) else result
             if isinstance(a, Table) or isinstance(b, Table):
                 return elementwise(function, (a, b))
-            return function(a, b)
+            result = function(a, b)
+            if last and type(result) is float and result and _cancelled(result, to_number(a), to_number(b)):
+                return 0.0
+            return result
         return fast
 
     def _call(self, tree, as_table):

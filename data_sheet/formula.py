@@ -252,7 +252,8 @@ class _Parser:
         if value == "(":
             inner = self._expression(0)
             self._close()
-            return inner
+            # 式の最後の足し算・引き算だけ桁落ちを 0 にする(recalc)ので、かっこの中のものは見分けられるようにする
+            return ("pos", inner) if inner[0] == "bin" and inner[1] in "+-" else inner
         raise FormulaSyntaxError(f"「{raw}」の所が読めません。")
 
     def _arguments(self):
