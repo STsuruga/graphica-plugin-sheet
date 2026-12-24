@@ -4,9 +4,15 @@
 Excel のように使える**データシート**を開き、選んだ範囲からグラフを作ります。シートを編集するとグラフにも反映されます
 (Graphica のプラグイン項目 P-116)。
 
-> **開発中**。プラグイン API 2.3 を含む Graphica が必要で、その版はまだ公開されていません。
+**Graphica 2.8.0 以上(プラグイン API 2.3)が必要です。**
 
 ![データシート](docs/sheet.png)
+
+## インストール
+
+1. [Releases](https://github.com/STsuruga/graphica-plugin-sheet/releases) から `data_sheet-<版>.zip` をダウンロードします(展開しなくてかまいません)。
+2. Graphica の 環境設定(左端の帯の ⚙ ▸ 環境設定...)の「プラグイン」タブ ▸ プラグインをインストール... から入れ、再起動します。
+3. ≡ ▸ プラグイン ▸ **データシートを開く...** か、Ctrl+Shift+D で開きます。
 
 ## できること
 
@@ -43,6 +49,8 @@ Excel のように使える**データシート**を開き、選んだ範囲か�
 - シートはプロジェクトファイル(.gra)に一緒に保存されます。
 
 ![書式を付けた表](docs/format.png)
+
+![フィルター](docs/filter.png)
 
 ![数式の入力](docs/formula.png)
 
@@ -94,13 +102,11 @@ Python 3.11 以上。
 ```bash
 python -m venv .venv
 .venv\Scripts\activate                 # macOS / Linux は source .venv/bin/activate
-pip install "graphica-plot @ git+https://github.com/STsuruga/Graphica@refs/pull/170/head#subdirectory=Graphica_project"
+pip install "graphica-plot>=2.8,<3"
 pip install -r requirements-dev.txt
 bash scripts/run_tests.sh              # ファイルごとに別のプロセスで並列に走らせる
 python scripts/build_zip.py --all      # dist/data_sheet-<version>.zip
 ```
-
-API 2.3 を含む版が PyPI に出たら、`graphica-plot` は PyPI から入れます。
 
 ## ライセンス
 
