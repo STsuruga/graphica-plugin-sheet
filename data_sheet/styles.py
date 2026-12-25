@@ -7,7 +7,7 @@ import re
 from functools import lru_cache
 from typing import NamedTuple
 
-from .functions import _DATE_CODES, _DATE_PIECE, _NUMBER_CODE, FUNCTIONS, guarded, is_date_code, protect
+from .functions import _DATE_CODES, _DATE_PIECE, _ELAPSED, _NUMBER_CODE, FUNCTIONS, guarded, is_date_code, protect
 from .values import CellError, display_text, is_number
 
 
@@ -50,7 +50,10 @@ def _quick(value, code):
         return None
     comma, places, exponent, percent = simple
     if exponent:
-        return None if percent or comma else f"{value or 0:.{places}E}"
+        mantissa = f"{abs(value):.14E}".partition("E")[0].rstrip("0")
+        if percent or comma or len(mantissa) == places + 3 and mantissa[-1] == "5":
+            return None  # 四捨五入の境目
+        return f"{value or 0:.{places}E}"
     if percent:
         value = value * 100
     digits = f"{value:.15g}"
@@ -133,7 +136,6 @@ def with_decimals(code, value, step):
     return code[:match.start()] + "0" + ("." + "0" * digits if digits else "") + code[match.end():]
 
 
-_ELAPSED = re.compile(r"\[(h+|m+|s+)\]", re.IGNORECASE)
 _EXCEL_PARTS = re.compile(r'"[^"]*"|\\.|\[\$([^\]-]*)[^\]]*\]|\[[^\]]*\]|_.|\*.', re.DOTALL)
 _SPECIAL = {  # 名前や地域の設定で決まる形。日本語版の Excel の見え方に合わせる
     "general": "", "g/標準": "", "@": "", "mm-dd-yy": "", "m/d/yy h:mm": "yyyy/m/d h:mm", "m/d/yy": "yyyy/m/d",
@@ -162,6 +164,15 @@ def from_excel(code):
     if "g" in plain.lower() or re.search("(?i)e(?![+-])", plain) and re.search("(?i)[md]", plain):
         code = re.sub('(?i)("[^"]*"|\\\\.)|g*e+|g+', lambda m: m[1] or "yyyy", code)  # 元号は西暦で見せる
     return normalized(code) or ""
+
+
+def elapsed_text(span, code):
+    """xlsx の経過時間(1日を越えても 36:00 のように数える)の、見えている文字。"""
+    text_of, days = FUNCTIONS["TEXT"].call, span.total_seconds() / 86400
+    text = guarded(text_of, days, _first_section(code))
+    if type(text) is CellError:
+        text = guarded(text_of, days, "[h]:mm:ss")
+    return str(span) if type(text) is CellError else text
 
 
 def _first_section(code):

@@ -14,7 +14,7 @@ from xml.etree import ElementTree
 from .address import column_letters, range_label
 from .filters import Values
 from .functions import serial
-from .styles import PLAIN, Style, from_excel, normalized
+from .styles import PLAIN, Style, elapsed_text, from_excel, normalized
 from .values import ERRORS, CellError, from_foreign, full_text, is_number, parse_text
 
 WHITESPACE = "whitespace"
@@ -143,7 +143,7 @@ def _trim(rows):
 
 
 def _excel_value(value):
-    # 時刻だけ・経過時間のセルは、表示どおりの文字にする
+    # 時刻だけのセルは、表示どおりの文字にする(経過時間は _read_xlsx が表示形式を見て直す)
     if isinstance(value, (dt.time, dt.timedelta)):
         return str(value)
     if isinstance(value, str) and value in ERRORS:
@@ -179,6 +179,8 @@ def _read_xlsx(path):
                 for row, source in zip(rows_of(values, sheet.title), rows_of(formulas, sheet.title, False)):
                     cells = [_excel_value(value) for value in row]
                     for col, original in enumerate(source):
+                        if isinstance(row[col], dt.timedelta):
+                            cells[col] = elapsed_text(row[col], original.number_format)
                         number = getattr(original, "_style_id", 0)
                         if number and cells[col] is not None:
                             style = known.get(number)
@@ -314,7 +316,7 @@ _NEWER = frozenset("""
     UNICHAR UNICODE VAR.P VAR.S XLOOKUP XOR
 """.split())
 _FUNCTION_OR_QUOTED = re.compile(r"""\"(?:[^"]|"")*"|'(?:[^']|'')*'|[A-Z][A-Z0-9.]*(?=\()""")
-_WRITTEN_FORMULA = re.compile(r'<c r="([A-Z]+[0-9]+)"([^>]*)>(<f[^>]*>.*?</f>)<v ?/></c>', re.DOTALL)
+_WRITTEN_FORMULA = re.compile(r'<c r="([A-Z]+[0-9]+)"([^>]*)>(<f[^>]*>.*?</f>)(?:<v ?/>|<v></v>)</c>', re.DOTALL)
 
 
 class FormulaCell:

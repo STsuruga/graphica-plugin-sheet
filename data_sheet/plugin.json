@@ -1,6 +1,6 @@
 {
   "name": "Data Sheet",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "api_version": "2.3",
   "author": "STsuruga",
   "description": "Excel と同じ操作の表。txt / csv / xlsx を開き、選んだ範囲をグラフにして値の変更を連動させる(P-116)",

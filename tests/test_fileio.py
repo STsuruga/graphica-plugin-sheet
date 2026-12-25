@@ -1,4 +1,6 @@
 import datetime as dt
+import re
+import zipfile
 
 import pytest
 
@@ -89,6 +91,35 @@ def test_written_formulas_carry_their_results(tmp_path):
     assert table.rows[1] == ["a<b", "#DIV/0!", True, 1.5, day, 7] and type(table.rows[1][1]) is CellError
     assert type(table.rows[2][0]) is CellError and type(table.rows[2][1]) is str
     assert len(table.formulas) == 5
+
+
+@pytest.mark.parametrize("empty", ["<v/>", "<v />", "<v></v>"])  # 標準ライブラリ・openpyxl・lxml の書き方
+def test_results_are_filled_whichever_way_openpyxl_writes(tmp_path, monkeypatch, empty):
+    path, fill = str(tmp_path / "f.xlsx"), fileio._fill_results
+
+    def rewritten(written, results):
+        with zipfile.ZipFile(written) as book:
+            parts = {name: book.read(name) for name in book.namelist()}
+        sheet = "xl/worksheets/sheet1.xml"
+        parts[sheet], count = re.subn(rb"<v ?/>|<v></v>", empty.encode(), parts[sheet])
+        assert count == 2
+        with zipfile.ZipFile(written, "w") as book:
+            for name, data in parts.items():
+                book.writestr(name, data)
+        fill(written, results)
+
+    monkeypatch.setattr(fileio, "_fill_results", rewritten)
+    fileio.write_xlsx(path, [("s", [[2, fileio.FormulaCell("=A1*1.5", 3.0), fileio.FormulaCell("=SUM(A1:A1*2)", 4.0, True)]], None)])
+    assert fileio.read_file(path)[0].rows == [[2, 3, 4]]
+
+
+def test_times_over_a_day_are_read_as_shown(tmp_path):
+    import openpyxl
+    path, book = str(tmp_path / "t.xlsx"), openpyxl.Workbook()
+    for row, value in enumerate((1.5, 0.25, 100.123456), 1):
+        book.active.cell(row, 1, value).number_format = "[h]:mm:ss"
+    book.save(path)
+    assert fileio.read_file(path)[0].rows == [["36:00:00"], ["6:00:00"], ["2402:57:47"]]
 
 
 def test_csv_for_excel(tmp_path):
